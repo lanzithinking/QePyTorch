@@ -5,10 +5,10 @@ import unittest
 
 import torch
 
-from qpytorch.distributions import MultivariateNormal, MultivariateQExponential
+from qpytorch.distributions import LegacyMultivariateQExponential, MultivariateNormal, MultivariateQExponential
 from qpytorch.kernels import ScaleKernel, RBFKernel
 from gpytorch.likelihoods import GaussianLikelihood
-from qpytorch.likelihoods import QExponentialLikelihood
+from qpytorch.likelihoods import LegacyQExponentialLikelihood, QExponentialLikelihood
 from qpytorch.means import ConstantMean
 from gpytorch.models import ExactGP
 from qpytorch.models import ExactQEP
@@ -38,10 +38,14 @@ class ExactQEPModel(ExactQEP):
     def forward(self, x):
         mean_x = self.mean_module(x)
         covar_x = self.covar_module(x)
+        if isinstance(self.likelihood, LegacyQExponentialLikelihood):
+            return LegacyMultivariateQExponential(mean_x, covar_x, self.likelihood.power)
         return MultivariateQExponential(mean_x, covar_x, self.likelihood.power)
 
 
 class TestLeaveOneOutPseudoLikelihood(unittest.TestCase):
+    likelihood_cls = QExponentialLikelihood
+
     def get_data(self, shapes, dtype=None, device=None):
         train_x = torch.rand(*shapes, dtype=dtype, device=device, requires_grad=True)
         train_y = torch.sin(train_x[..., 0]) + torch.cos(train_x[..., 1])
@@ -50,7 +54,7 @@ class TestLeaveOneOutPseudoLikelihood(unittest.TestCase):
             likelihood = GaussianLikelihood().to(dtype=dtype, device=device)
             model = ExactGPModel(train_x, train_y, likelihood).to(dtype=dtype, device=device)
         elif TEST_MDL == 'QEP':
-            likelihood = QExponentialLikelihood(power=power).to(dtype=dtype, device=device)
+            likelihood = self.likelihood_cls(power=power).to(dtype=dtype, device=device)
             model = ExactQEPModel(train_x, train_y, likelihood).to(dtype=dtype, device=device)
         loocv = LeaveOneOutPseudoLikelihood(likelihood=likelihood, model=model)
         return train_x, train_y, loocv
@@ -90,11 +94,15 @@ class TestLeaveOneOutPseudoLikelihood(unittest.TestCase):
                 model = ExactGPModel(train_x[inds, :], train_y[inds], likelihood)
             elif TEST_MDL == 'QEP':
                 power = torch.tensor(1.0)
-                likelihood = QExponentialLikelihood(power=power)
+                likelihood = self.likelihood_cls(power=power)
                 model = ExactQEPModel(train_x[inds, :], train_y[inds], likelihood)
             model.eval()
             with torch.no_grad():
                 preds = likelihood(model(train_x[i, :].unsqueeze(0)))
+                if TEST_MDL == 'QEP' and self.likelihood_cls is QExponentialLikelihood:
+                    # consistent Q-EP: the exact predictive law given the other n - 1 points
+                    loocv_2 += preds.log_prob(train_y[i].unsqueeze(0))
+                    continue
                 mean, var = preds.mean, preds.variance
                 loocv_2 += -0.5 * var.log() - 0.5 * (train_y[i] - mean).abs().pow(power) / var**(power/2.) - 0.5 * math.log(2 * math.pi)
                 if TEST_MDL == 'QEP' and power!=2: loocv_2 += (power/2.-1) * ( (train_y[i] - mean).abs().log() -0.5 * var.log() )
@@ -104,6 +112,10 @@ class TestLeaveOneOutPseudoLikelihood(unittest.TestCase):
             loocv_1.item(),
             loocv_2.item(),
         )
+
+
+class TestLegacyLeaveOneOutPseudoLikelihood(TestLeaveOneOutPseudoLikelihood):
+    likelihood_cls = LegacyQExponentialLikelihood
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import torch
 from linear_operator import LinearOperator, to_linear_operator
 from linear_operator.operators import (
@@ -12,25 +14,47 @@ from linear_operator.operators import (
 from .multivariate_qexponential import MultivariateQExponential
 
 
+def _tilt_without_dim(qep: MultivariateQExponential, dim: int):
+    """The tilt of a batch QEP with the batch dimension `dim` merged into the event (it must not vary along it)."""
+    nu, rho = qep.nu, qep.rho
+    if nu.dim() == 0:
+        return nu, rho
+    nu0, rho0 = nu.select(dim, 0), rho.select(dim, 0)
+    if not (torch.equal(nu.detach(), nu0.unsqueeze(dim).expand_as(nu).detach())
+            and torch.equal(rho.detach(), rho0.unsqueeze(dim).expand_as(rho).detach())):
+        raise ValueError(
+            "The tasks of a MultitaskMultivariateQExponential share one mixing variable, so the tilt (nu, rho) "
+            "of the batch QEP must not vary along the task dimension."
+        )
+    return nu0, rho0
+
+
 class MultitaskMultivariateQExponential(MultivariateQExponential):
-    """
-    Constructs a multi-output multivariate Q-Exponential random variable, based on mean and covariance
-    Can be multi-output multivariate, or a batch of multi-output multivariate Q-Exponential
+    r"""
+    Constructs a multi-output (consistent) multivariate Q-Exponential random variable, based on mean and (scale)
+    covariance. Can be multi-output multivariate, or a batch of multi-output multivariate Q-Exponential.
+    All outputs (tasks) and all data share one mixing variable :math:`\xi`: for an `n x t` mean,
+    :math:`\mathrm{vec}(\mathbf U)\sim\mathrm{cq\text{-}ED}_{nt}(\mathrm{vec}(\mathbf M),\mathbf C)`, so tasks
+    with a block-diagonal covariance are marginally identical but uncorrelated (m.i.u.), not independent.
 
     Passing a matrix mean corresponds to a multi-output multivariate Q-Exponential
     Passing a matrix mean corresponds to a batch of multivariate Q-Exponentials
 
     :param torch.Tensor mean:  An `n x t` or batch `b x n x t` matrix of means for the QEP distribution.
-    :param ~linear_operator.operators.LinearOperator covar: An `... x NT x NT` (batch) matrix.
-        covariance matrix of QEP distribution.
-    :param power: (default=2.0) (scalar) power of QEP distribution.
+    :param ~linear_operator.operators.LinearOperator covariance_matrix: An `... x NT x NT` (batch) matrix.
+        (scale) covariance matrix of QEP distribution.
+    :param power: (default=2.0) (scalar) power :math:`q\in(0,2]` of QEP distribution.
+    :param nu: (default=0.0) tilt :math:`\nu` of the mixing law (scalar or of the batch shape).
+    :param rho: (default=0.0) tilt :math:`\rho` of the mixing law (scalar or of the batch shape).
     :param bool validate_args: (default=False) If True, validate `mean` and `covariance_matrix` arguments.
     :param bool interleaved: (default=True) If True, covariance matrix is interpreted as block-diagonal w.r.t.
         inter-task covariances for each observation. If False, it is interpreted as block-diagonal
         w.r.t. inter-observation covariance for each task.
     """
 
-    def __init__(self, mean, covariance_matrix, power=torch.tensor(2.0), validate_args=False, interleaved=True):
+    def __init__(
+        self, mean, covariance_matrix, power=torch.tensor(2.0), nu=0.0, rho=0.0, validate_args=False, interleaved=True
+    ):
         if not torch.is_tensor(mean) and not isinstance(mean, LinearOperator):
             raise RuntimeError("The mean of a MultitaskMultivariateQExponential must be a Tensor or LinearOperator")
 
@@ -67,7 +91,9 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
             mean_qep = mean.reshape(*mean.shape[:-2], -1)
         else:
             mean_qep = mean.transpose(-1, -2).reshape(*mean.shape[:-2], -1)
-        super().__init__(mean=mean_qep, covariance_matrix=covariance_matrix, power=power, validate_args=validate_args)
+        super().__init__(
+            mean=mean_qep, covariance_matrix=covariance_matrix, power=power, nu=nu, rho=rho, validate_args=validate_args
+        )
 
     @property
     def base_sample_shape(self):
@@ -117,10 +143,13 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
             )
 
         num_dim = batch_qep.mean.dim()
+        nu, rho = _tilt_without_dim(batch_qep, task_dim)
         res = cls(
             mean=batch_qep.mean.permute(*range(0, task_dim), *range(task_dim + 1, num_dim), task_dim),
             covariance_matrix=BlockInterleavedLinearOperator(batch_qep.lazy_covariance_matrix, block_dim=task_dim),
-            power=batch_qep.power
+            power=batch_qep.power,
+            nu=nu,
+            rho=rho,
         )
         return res
 
@@ -171,7 +200,7 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
             *[qep.lazy_covariance_matrix.unsqueeze(0) for qep in qeps], dim=0, output_device=mean.device
         )
         covar_lazy = BlockDiagLinearOperator(covar_blocks_lazy, block_dim=0)
-        return cls(mean=mean, covariance_matrix=covar_lazy, power=qeps[0].power, interleaved=False)
+        return cls(mean=mean, covariance_matrix=covar_lazy, **qeps[0].mixing_kwargs, interleaved=False)
 
     @classmethod
     def from_repeated_qep(cls, qep, num_tasks):
@@ -203,7 +232,10 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
     def expand(self, batch_size):
         new_mean = self.mean.expand(torch.Size(batch_size) + self.mean.shape[-2:])
         new_covar = self._covar.expand(torch.Size(batch_size) + self._covar.shape[-2:])
-        res = self.__class__(new_mean, new_covar, power=self.power, interleaved=self._interleaved)
+        nu, rho = self.nu, self.rho
+        if nu.dim() > 0:
+            nu, rho = nu.expand(torch.Size(batch_size)), rho.expand(torch.Size(batch_size))
+        res = self.__class__(new_mean, new_covar, power=self.power, nu=nu, rho=rho, interleaved=self._interleaved)
         return res
 
     def get_base_samples(self, sample_shape=torch.Size(), **kwargs):
@@ -275,7 +307,12 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
         task_covars = full_covar[
             ..., data_indices + task_indices.unsqueeze(-2), data_indices + task_indices.unsqueeze(-1)
         ]
-        return MultivariateQExponential(self.mean, to_linear_operator(task_covars).add_jitter(jitter_val=jitter_val), self.power)
+        nu, rho = self.nu, self.rho
+        if nu.dim() > 0:
+            nu, rho = nu.unsqueeze(-1), rho.unsqueeze(-1)
+        return MultivariateQExponential(
+            self.mean, to_linear_operator(task_covars).add_jitter(jitter_val=jitter_val), power=self.power, nu=nu, rho=rho
+        )
     
     # to_data_independent_dist = to_data_uncorrelated_dist # alias to the same function with a more appropriate name
 
@@ -328,6 +365,8 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
                 mean=new_mean,
                 covariance_matrix=self.lazy_covariance_matrix[idx],
                 power=self.power,
+                nu=self._batch_tilt(idx)[0],
+                rho=self._batch_tilt(idx)[1],
                 interleaved=self._interleaved,
             )
         elif len(idx) > self.mean.dim():
@@ -335,6 +374,7 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
         else:
             # We have an index that extends over all dimensions
             batch_idx = idx[:-2]
+            nu, rho = self._batch_tilt(batch_idx)
             if self._interleaved:
                 row_idx = idx[-2]
                 col_idx = idx[-1]
@@ -353,7 +393,7 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
                 new_cov = DiagLinearOperator(
                     self.lazy_covariance_matrix.diagonal()[batch_idx + (row_idx * num_cols + col_idx,)]
                 )
-                return MultivariateQExponential(mean=new_mean, covariance_matrix=new_cov, power=self.power)
+                return MultivariateQExponential(mean=new_mean, covariance_matrix=new_cov, power=self.power, nu=nu, rho=rho)
             elif isinstance(row_idx, int) and isinstance(col_idx, slice):
                 # A block of the covariance matrix
                 row_idx = _normalize_index(row_idx, num_rows)
@@ -364,14 +404,14 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
                     col_idx.step,
                 )
                 new_cov = self.lazy_covariance_matrix[batch_idx + (new_slice, new_slice)]
-                return MultivariateQExponential(mean=new_mean, covariance_matrix=new_cov, power=self.power)
+                return MultivariateQExponential(mean=new_mean, covariance_matrix=new_cov, power=self.power, nu=nu, rho=rho)
             elif isinstance(row_idx, slice) and isinstance(col_idx, int):
                 # A block of the reversely interleaved covariance matrix
                 row_idx = _normalize_slice(row_idx, num_rows)
                 col_idx = _normalize_index(col_idx, num_cols)
                 new_slice = slice(row_idx.start + col_idx, row_idx.stop * num_cols + col_idx, row_idx.step * num_cols)
                 new_cov = self.lazy_covariance_matrix[batch_idx + (new_slice, new_slice)]
-                return MultivariateQExponential(mean=new_mean, covariance_matrix=new_cov, power=self.power)
+                return MultivariateQExponential(mean=new_mean, covariance_matrix=new_cov, power=self.power, nu=nu, rho=rho)
             elif (
                 isinstance(row_idx, slice)
                 and isinstance(col_idx, slice)
@@ -382,6 +422,8 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
                     mean=new_mean,
                     covariance_matrix=new_cov,
                     power=self.power,
+                    nu=nu,
+                    rho=rho,
                     interleaved=self._interleaved,
                     validate_args=False,
                 )
@@ -395,7 +437,13 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
                 indices = (row_grid * num_cols + col_grid).reshape(-1)
                 new_cov = self.lazy_covariance_matrix[batch_idx + (indices,)][..., indices]
                 return MultitaskMultivariateQExponential(
-                    mean=new_mean, covariance_matrix=new_cov, power=self.power, interleaved=self._interleaved, validate_args=False
+                    mean=new_mean,
+                    covariance_matrix=new_cov,
+                    power=self.power,
+                    nu=nu,
+                    rho=rho,
+                    interleaved=self._interleaved,
+                    validate_args=False,
                 )
             else:
                 # row_idx and col_idx have pairs of indices
@@ -404,7 +452,9 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
                 return MultivariateQExponential(
                     mean=new_mean,
                     covariance_matrix=new_cov,
-                    power=self.power
+                    power=self.power,
+                    nu=nu,
+                    rho=rho,
                 )
 
     def __repr__(self) -> str:

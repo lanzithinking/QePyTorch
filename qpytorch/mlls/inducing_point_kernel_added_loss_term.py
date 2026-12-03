@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 from typing import Union
 import torch
 
 from ..distributions import MultivariateNormal, MultivariateQExponential
-from ..likelihoods import GaussianLikelihood, MultitaskGaussianLikelihood, QExponentialLikelihood, MultitaskQExponentialLikelihood
+from ..distributions.qexponential_mixing import log_M
+from ..likelihoods import (
+    GaussianLikelihood,
+    MultitaskGaussianLikelihood,
+    MultitaskQExponentialLikelihood,
+    QExponentialLikelihood,
+    _LegacyQExponentialLikelihoodBase,
+)
 from gpytorch.mlls.added_loss_term import AddedLossTerm
 
 
@@ -63,7 +72,35 @@ class InducingPointKernelAddedLossTerm(AddedLossTerm):
             r = (diag / noise_diag).sum(dim=[-1, -2])
         else:
             r = (diag / noise_diag).sum(dim=-1)
-        res = -0.5 * r**(self.likelihood.power/2. if hasattr(self.likelihood,'power') else 1)
-        if 'QExponential' in self.likelihood.__class__.__name__:
-            if self.likelihood.power!=2: res += -0.5 * noise_diag.log().sum() + torch.tensor(noise_diag.shape[-2:]).prod()/2. * (self.likelihood.power/2.-1) * r.log()
-        return res
+        if isinstance(self.likelihood, _LegacyQExponentialLikelihoodBase):
+            # legacy Q-EP (Li et al., 2023)
+            power = self.likelihood.power
+            res = -0.5 * r ** (power / 2.0)
+            if power != 2:
+                res += -0.5 * noise_diag.log().sum() + torch.tensor(noise_diag.shape[-2:]).prod() / 2.0 * (
+                    power / 2.0 - 1
+                ) * r.log()
+            return res
+        marginal, target = getattr(self, "_marginal", None), getattr(self, "_target", None)
+        if (
+            isinstance(marginal, MultivariateQExponential)
+            and not marginal.is_gaussian
+            and target is not None
+        ):
+            # consistent Q-EP: p(y | xi) >= N(y; 0, (Q + s^2 I)/xi) exp(-xi r / 2) for every xi, and integrating over
+            # xi gives log p(y) >= log q-ED(y; 0, Q + s^2 I) + log M_{nu+N}(rho + r_y + r) - log M_{nu+N}(rho + r_y)
+            diff = (target - marginal.mean).reshape(*marginal.batch_shape, -1)
+            r_y = marginal.lazy_covariance_matrix.inv_quad(diff.unsqueeze(-1))
+            num = marginal.event_shape.numel()
+            nu, rho = marginal.nu + num, marginal.rho
+            res = log_M(marginal.power, nu, rho + r_y + r) - log_M(marginal.power, nu, rho + r_y)
+            return res.to(r.dtype)
+        return -0.5 * r
+
+    def set_marginal(self, marginal: Union[MultivariateNormal, MultivariateQExponential], target: torch.Tensor) -> None:
+        r"""
+        Store the marginal :math:`p(\mathbf y)` of the (inducing point) model and the targets, which the bound of the
+        consistent Q-EP needs (called by :class:`~qpytorch.mlls.ExactMarginalLogLikelihood`).
+        """
+        self._marginal = marginal
+        self._target = target

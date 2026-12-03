@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import functools
 from abc import ABC, abstractproperty
 from copy import deepcopy
@@ -10,9 +12,17 @@ from linear_operator.operators import LinearOperator
 from torch import Tensor
 
 from .. import settings
-from ..distributions import Delta, Distribution, MultivariateNormal, MultivariateQExponential
+from ..distributions import (
+    Delta,
+    Distribution,
+    LegacyMultitaskMultivariateQExponential,
+    LegacyMultivariateQExponential,
+    MultitaskMultivariateQExponential,
+    MultivariateNormal,
+    MultivariateQExponential,
+)
 from ..kernels import Kernel
-from ..likelihoods import GaussianLikelihood, QExponentialLikelihood
+from ..likelihoods import GaussianLikelihood, QExponentialLikelihood, _LegacyQExponentialLikelihoodBase
 from ..means import Mean
 from ..models import ApproximateGP, ApproximateQEP, ExactGP, ExactQEP
 from ..models.exact_prediction_strategies import DefaultPredictionStrategy
@@ -24,8 +34,8 @@ from . import _VariationalDistribution
 class _BaseExactGP(ExactGP):
     def __init__(
         self,
-        train_inputs: Optional[Union[Tensor, Tuple[Tensor, ...]]],
-        train_targets: Optional[Tensor],
+        train_inputs: Tensor | tuple[Tensor, ...] | None,
+        train_targets: Tensor | None,
         likelihood: GaussianLikelihood,
         mean_module: Mean,
         covar_module: Kernel,
@@ -56,7 +66,31 @@ class _BaseExactQEP(ExactQEP):
     def forward(self, x: Tensor, **kwargs) -> MultivariateQExponential:
         mean = self.mean_module(x)
         covar = self.covar_module(x)
+        if isinstance(self.likelihood, _LegacyQExponentialLikelihoodBase):
+            return LegacyMultivariateQExponential(mean, covar, power=self.likelihood.power)
         return MultivariateQExponential(mean, covar, power=self.likelihood.power)
+
+
+def _count_shared_mixing_once(kl: Tensor, q: Distribution, p: Distribution) -> Tensor:
+    r"""
+    For a consistent Q-EP whose batch of latent functions shares one mixing variable :math:`\xi` (a scalar tilt of
+    :math:`q(\xi)`), :func:`torch.distributions.kl.kl_divergence` counts :math:`\mathrm{KL}(q(\xi)\Vert p(\xi))`
+    once for every member of the batch. Spread one copy of it over the batch instead, so that the sum over the
+    batch is the KL divergence of the augmented variational family.
+    """
+    if not isinstance(p, MultivariateQExponential) or p.is_gaussian:
+        return kl
+    if isinstance(q, MultivariateQExponential):
+        q_mixing = q.mixing
+    else:  # e.g. a point mass carrying the variational mixing law (DeltaVariationalDistribution)
+        q_mixing = getattr(q, "mixing", None)
+        if q_mixing is None:
+            return kl
+    if q_mixing.is_degenerate or q_mixing.nu.dim() > 0 or p.nu.dim() > 0 or kl.dim() == 0 or kl.numel() <= 1:
+        return kl
+    n = kl.numel()
+    kl_xi = torch.distributions.kl.kl_divergence(q_mixing, p.mixing).to(kl.dtype)
+    return kl - kl_xi * (n - 1) / n
 
 
 def _add_cache_hook(tsr: Tensor, pred_strat: DefaultPredictionStrategy) -> Tensor:
@@ -80,7 +114,7 @@ class _VariationalStrategy(Module, ABC):
         inducing_points: Tensor,
         variational_distribution: _VariationalDistribution,
         learn_inducing_locations: bool = True,
-        jitter_val: Optional[float] = None,
+        jitter_val: float | None = None,
     ):
         super().__init__()
 
@@ -102,10 +136,22 @@ class _VariationalStrategy(Module, ABC):
         self._variational_distribution = variational_distribution
         self.register_buffer("variational_params_initialized", torch.tensor(0))
 
+        # For the consistent Q-EP, the variational distribution needs a learnable mixing law q(xi): give one to a
+        # (consistent) variational distribution that was built without the power of the model
+        power = getattr(model, "power", None)
+        if (
+            power is not None
+            and isinstance(variational_distribution, _VariationalDistribution)
+            and not variational_distribution._legacy
+            and not hasattr(variational_distribution, "raw_variational_nu")
+            and not hasattr(variational_distribution, "power")
+        ):
+            variational_distribution._register_qep({"power": power})
+
     def _clear_cache(self) -> None:
         clear_cache_hook(self)
 
-    def _expand_inputs(self, x: Tensor, inducing_points: Tensor) -> Tuple[Tensor, Tensor]:
+    def _expand_inputs(self, x: Tensor, inducing_points: Tensor) -> tuple[Tensor, Tensor]:
         """
         Pre-processing step in __call__ to make x the same batch_shape as the inducing points
         """
@@ -142,12 +188,41 @@ class _VariationalStrategy(Module, ABC):
     def variational_distribution(self) -> Distribution:
         return self._variational_distribution()
 
+    @property
+    def _legacy_qep(self) -> bool:
+        """True if the variational distribution is one of the legacy Q-EP."""
+        return getattr(self._variational_distribution, "_legacy", False)
+
+    def _qep(
+        self,
+        mean: Tensor,
+        covar: Union[Tensor, LinearOperator],
+        tilted: bool = False,
+        power=None,
+        multitask: bool = False,
+        **kwargs,
+    ) -> Union[MultivariateQExponential, LegacyMultivariateQExponential]:
+        r"""
+        A Q-EP distribution with the power of the model (or `power`): a legacy one if the variational distribution
+        is a legacy one; otherwise a consistent one, with the variational mixing law :math:`q(\xi)` if `tilted`
+        (for :math:`q(\mathbf u)` and the predictive :math:`q(f)`) and the prior :math:`F_q` if not. With
+        `multitask`, a multitask distribution (`kwargs` such as `interleaved` are passed on).
+        """
+        power = self.model.power if power is None else power
+        if self._legacy_qep:
+            cls = LegacyMultitaskMultivariateQExponential if multitask else LegacyMultivariateQExponential
+            return cls(mean, covar, power=power, **kwargs)
+        tilt = getattr(self._variational_distribution, "mixing_tilt", {}) if tilted else {}
+        cls = MultitaskMultivariateQExponential if multitask else MultivariateQExponential
+        return cls(mean, covar, power=power, **tilt, **kwargs)
+
     def forward(
         self,
         x: Tensor,
         inducing_points: Tensor,
         inducing_values: Tensor,
-        variational_inducing_covar: Optional[LinearOperator] = None,
+        variational_inducing_covar: LinearOperator | None = None,
+        diag: bool = True,
         **kwargs,
     ) -> Union[MultivariateNormal, MultivariateQExponential]:
         r"""
@@ -161,9 +236,15 @@ class _VariationalStrategy(Module, ABC):
         :param inducing_points: Locations :math:`\mathbf Z` of the inducing points
         :param inducing_values: Samples of the inducing function values :math:`\mathbf u`
             (or the mean of the distribution :math:`q(\mathbf u)` if q is a Gaussian or Q-Exponential.
-        :param variational_inducing_covar: If the distribuiton :math:`q(\mathbf u)` is
+        :param variational_inducing_covar: If the distribution :math:`q(\mathbf u)` is
             Gaussian (Q-Exponential), then this variable is the covariance matrix of that Gaussian (Q-Exponential).
             Otherwise, it will be None.
+        :param diag: If true and this module is in train mode, this method is allowed to skip the off-diagonal entries
+            in the predictive covariance and only compute the predictive variance, whenever it's deemed more efficient
+            by the underlying implementation. In that case, the off-diagonal entries in the covariance matrix of the
+            returned :class:`~gpytorch.distributions.MultivariateNormal` could be arbitrary dummy values. If this
+            argument is false, then this method computes the full covariance matrix even in train mode. This argument
+            is ignored if this module is in eval mode, in which case the full covariance matrix is always computed.
 
         :rtype: :obj:`~gpytorch.distributions.MultivariateNormal` (`~qpytorch.distributions.MultivariateQExponential`)
         :return: The distribution :math:`q( \mathbf f(\mathbf X))`
@@ -176,8 +257,9 @@ class _VariationalStrategy(Module, ABC):
         and the prior inducing distribution :math:`p(\mathbf u)`.
         """
         with settings.max_preconditioner_size(0):
-            kl_divergence = torch.distributions.kl.kl_divergence(self.variational_distribution, self.prior_distribution)
-        return kl_divergence
+            variational_dist, prior_dist = self.variational_distribution, self.prior_distribution
+            kl_divergence = torch.distributions.kl.kl_divergence(variational_dist, prior_dist)
+        return _count_shared_mixing_once(kl_divergence, variational_dist, prior_dist)
 
     @cached(name="amortized_exact_")
     def amortized_exact_(
@@ -248,15 +330,15 @@ class _VariationalStrategy(Module, ABC):
             inducing_exact_model.prediction_strategy = pred_strat
         return inducing_exact_model
 
-    def pseudo_points(self) -> Tuple[Tensor, Tensor]:
+    def pseudo_points(self) -> tuple[Tensor, Tensor]:
         raise NotImplementedError("Each variational strategy must implement its own pseudo points method")
 
     def get_fantasy_model(
         self,
         inputs: Tensor,
         targets: Tensor,
-        mean_module: Optional[Module] = None,
-        covar_module: Optional[Module] = None,
+        mean_module: Module | None = None,
+        covar_module: Module | None = None,
         **kwargs,
     ) -> Union[ExactGP, ExactQEP]:
         r"""
@@ -349,14 +431,21 @@ class _VariationalStrategy(Module, ABC):
         fantasy_model.prediction_strategy = fant_pred_strat
         return fantasy_model
 
-    def __call__(self, x: Tensor, prior: bool = False, **kwargs) -> Union[MultivariateNormal, MultivariateQExponential]:
+    def __call__(self, x: Tensor, prior: bool = False, diag: bool = True, **kwargs) -> Union[MultivariateNormal, MultivariateQExponential]:
         # If we're in prior mode, then we're done!
         if prior:
-            return self.model.forward(x, **kwargs)
+            if isinstance(self.model, _VariationalStrategy):
+                # If the model is itself a variational strategy, we need to force it to compute the full covariance in
+                # case that the model is in train mode.
+                return self.model.forward(x, diag=False, **kwargs)
+            else:
+                # Otherwise, the model is `ApproximateGP`. So we can just call forward.
+                return self.model.forward(x, **kwargs)
 
         # Delete previously cached items from the training distribution
         if self.training:
             self._clear_cache()
+
         # (Maybe) initialize variational distribution
         if not self.variational_params_initialized.item():
             prior_dist = self.prior_distribution
@@ -372,20 +461,26 @@ class _VariationalStrategy(Module, ABC):
         variational_dist_u = self.variational_distribution
 
         # Get q(f)
-        if isinstance(variational_dist_u, (MultivariateNormal, MultivariateQExponential)):
+        if isinstance(variational_dist_u, (MultivariateNormal, MultivariateQExponential, LegacyMultivariateQExponential)):
             return super().__call__(
                 x,
                 inducing_points,
                 inducing_values=variational_dist_u.mean,
                 variational_inducing_covar=variational_dist_u.lazy_covariance_matrix,
+                diag=diag,
                 **kwargs,
             )
         elif isinstance(variational_dist_u, Delta):
             return super().__call__(
-                x, inducing_points, inducing_values=variational_dist_u.mean, variational_inducing_covar=None, **kwargs
+                x,
+                inducing_points,
+                inducing_values=variational_dist_u.mean,
+                variational_inducing_covar=None,
+                diag=diag,
+                **kwargs,
             )
         else:
             raise RuntimeError(
-                f"Invalid variational distribuition ({type(variational_dist_u)}). "
+                f"Invalid variational distribution ({type(variational_dist_u)}). "
                 "Expected a multivariate normal (q-exponential) or a delta distribution."
             )

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import torch
-from linear_operator.operators import BlockDiagLinearOperator
 
 from ... import settings
-from ...distributions import MultitaskMultivariateQExponential
+from ...distributions import LegacyMultitaskMultivariateQExponential, MultitaskMultivariateQExponential
 from ..approximate_qep import ApproximateQEP
-from .deep_qep import DeepQEP, DeepQEPLayer
+from .deep_qep import _to_multitask, DeepQEP, DeepQEPLayer
+
+_MULTITASK_QEPS = (MultitaskMultivariateQExponential, LegacyMultitaskMultivariateQExponential)
 
 
 class DSPPLayer(DeepQEPLayer):
@@ -45,9 +48,9 @@ class DSPPLayer(DeepQEPLayer):
             self.quad_sites = torch.nn.Parameter(torch.randn(num_quad_sites, input_dims))
 
     def __call__(self, inputs, **kwargs):
-        if isinstance(inputs, MultitaskMultivariateQExponential):
+        if isinstance(inputs, _MULTITASK_QEPS):
             # This is for subsequent layers. We apply quadrature here
-            # Mean, stdv are q x ... x n x t
+            # Mean, stdv (scale) are q x ... x n x t; the learned quadrature sites absorb the mixing variable
             mus, sigmas = inputs.mean, inputs.variance.sqrt()
             qg = self.quad_sites.view([self.num_quad_sites] + [1] * (mus.dim() - 2) + [self.input_dims])
             sigmas = sigmas * qg
@@ -83,10 +86,8 @@ class DSPPLayer(DeepQEPLayer):
             output = output.expand(torch.Size([self.num_quad_sites]) + output.batch_shape)
 
         if self.num_quad_sites > 0:
-            if self.output_dims is not None and not isinstance(output, MultitaskMultivariateQExponential):
-                mean = output.loc.transpose(-1, -2)
-                covar = BlockDiagLinearOperator(output.lazy_covariance_matrix, block_dim=-3)
-                output = MultitaskMultivariateQExponential(mean, covar, power=output.power, interleaved=False)
+            if self.output_dims is not None and not isinstance(output, _MULTITASK_QEPS):
+                output = _to_multitask(output)
         else:
             output = output.loc.transpose(-1, -2)  # this layer provides noiseless kernel interpolation
 

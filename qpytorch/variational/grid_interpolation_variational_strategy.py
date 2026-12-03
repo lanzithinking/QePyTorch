@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import torch
+from linear_operator import LinearOperator
 from linear_operator.operators import InterpolatedLinearOperator
 from linear_operator.utils.interpolation import left_interp
+from torch import Tensor
 
 from ..distributions import MultivariateNormal, MultivariateQExponential
 from gpytorch.utils.interpolation import Interpolation
@@ -48,9 +52,7 @@ class GridInterpolationVariationalStrategy(_VariationalStrategy):
                     inducing_points[j * grid_size**i : (j + 1) * grid_size**i, :i].copy_(prev_points)
             prev_points = inducing_points[: grid_size ** (i + 1), : (i + 1)]
 
-        super(GridInterpolationVariationalStrategy, self).__init__(
-            model, inducing_points, variational_distribution, learn_inducing_locations=False
-        )
+        super().__init__(model, inducing_points, variational_distribution, learn_inducing_locations=False)
         object.__setattr__(self, "model", model)
 
         self.register_buffer("grid", grid)
@@ -76,16 +78,24 @@ class GridInterpolationVariationalStrategy(_VariationalStrategy):
         out = self.model.forward(self.inducing_points)
         # TODO: investigate why smaller than 1e-3 breaks some tests
         if hasattr(self.model, 'power'):
-            res = MultivariateQExponential(out.mean, out.lazy_covariance_matrix.add_jitter(1e-3), power=self.model.power)
+            res = self._qep(out.mean, out.lazy_covariance_matrix.add_jitter(1e-3))
         else:
             res = MultivariateNormal(out.mean, out.lazy_covariance_matrix.add_jitter(1e-3))
         return res
 
-    def forward(self, x, inducing_points, inducing_values, variational_inducing_covar=None):
+    def forward(
+        self,
+        x: Tensor,
+        inducing_points: Tensor,
+        inducing_values: Tensor,
+        variational_inducing_covar: LinearOperator | None = None,
+        diag: bool = True,
+        **kwargs,
+    ):
         if variational_inducing_covar is None:
             raise RuntimeError(
                 "GridInterpolationVariationalStrategy is only compatible with Gaussian (Q-Exponential) variational "
-                f"distributions. Got ({self.variational_distribution.__class__.__name__}."
+                f"distributions. Got {self.variational_distribution.__class__.__name__}."
             )
 
         variational_distribution = self.variational_distribution
@@ -107,7 +117,7 @@ class GridInterpolationVariationalStrategy(_VariationalStrategy):
             interp_values,
         )
         if hasattr(self.model, 'power'):
-            output = MultivariateQExponential(predictive_mean, predictive_covar, power=self.model.power)
+            output = self._qep(predictive_mean, predictive_covar, tilted=True)
         else:
             output = MultivariateNormal(predictive_mean, predictive_covar)
         return output

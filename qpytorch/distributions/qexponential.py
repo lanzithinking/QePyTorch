@@ -1,154 +1,300 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import math
-from numbers import Number, Real
+from numbers import Number
+from typing import Optional, Tuple, Union
 
 import torch
-from torch.distributions import constraints, Chi2
-from torch.distributions.exp_family import ExponentialFamily
-from torch.distributions.kl import register_kl
+from torch import Tensor
+from torch.distributions import constraints
+from torch.distributions.kl import kl_divergence, register_kl
 from torch.distributions.utils import _standard_normal, broadcast_all
 
 from gpytorch.distributions.distribution import Distribution
 
+from .qexponential_mixing import QExponentialMixing, _as_power, _is_two, log_M, qexponential_kappa
+
 __all__ = ["QExponential"]
 
 
-class QExponential(ExponentialFamily, Distribution):
+def _as_tilt(value: Union[Tensor, Number], like: Tensor) -> Tensor:
+    if isinstance(value, Tensor):
+        return value
+    return torch.tensor(float(value), dtype=torch.float64, device=like.device)
+
+
+class QExponential(Distribution):
     r"""
-    Creates a q-exponential distribution parameterized by
-    :attr:`loc`, :attr:`scale` and :attr:`power`, with the following density
-    
+    Creates a (consistent) univariate q-exponential distribution parameterized by :attr:`loc`, :attr:`scale` and
+    :attr:`power` :math:`q\in(0,2]`, with density
+
     .. math::
-    
-        p(x; \mu, \sigma^2) = \frac{q}{2}(2\pi\sigma^2)^{-\frac{1}{2}}
-        \left|\frac{x-\mu}{\sigma}\right|^{\frac{q}{2}-1} 
-        \exp\left\{-\frac{1}{2}\left|\frac{x-\mu}{\sigma}\right|^q\right\}
+
+        p(x; \mu, \sigma) = \frac{1}{2^{1+1/q}\Gamma(1+1/q)\,\sigma}
+        \exp\left\{-\frac{1}{2}\left|\frac{x-\mu}{\sigma}\right|^q\right\}.
+
+    It is the Gaussian scale mixture :math:`x=\mu+\sigma z/\sqrt\xi`, :math:`z\sim\mathcal N(0,1)`,
+    :math:`\xi\sim F_q` (:class:`~qpytorch.distributions.QExponentialMixing`), and the one-dimensional marginal of
+    :class:`~qpytorch.distributions.MultivariateQExponential`. With a tilt :math:`(\nu,\rho)` the mixing law is
+    :math:`F_q^{(\nu,\rho)}` and the density is
+    :math:`(2\pi\sigma^2)^{-1/2}M_{\nu+1}(\rho+z^2)/M_\nu(\rho)`, :math:`z=(x-\mu)/\sigma`; the marginals of exact
+    QEP posteriors are of this form. Each element of a batch has its own mixing variable.
+
+    Unlike the legacy univariate distribution (:class:`~qpytorch.distributions.LegacyQExponential`), whose density
+    carries a factor :math:`|x-\mu|^{q/2-1}`, this density is exactly the q-exponential (generalized normal) one.
+    As for the legacy distribution, `stddev` and `variance` refer to the scale :math:`\sigma`; the standard deviation
+    of :math:`x` is :math:`\sigma` times :attr:`rescalor` (:math:`\sqrt{\kappa_q}` for the untilted law).
 
     Example::
 
         >>> # xdoctest: +IGNORE_WANT("non-deterministic")
-        >>> m = QExponential(torch.tensor([0.0]), torch.tensor([1.0]))
-        >>> m.sample()  # q-exponentially distributed with loc=0, scale=1 and power=2
+        >>> m = QExponential(torch.tensor([0.0]), torch.tensor([1.0]), torch.tensor(1.0))
+        >>> m.sample()  # Laplace distributed with loc=0 and scale 2 (q = 1)
         tensor([ 0.1046])
 
     Args:
         loc (float or Tensor): mean of the distribution (often referred to as mu)
-        scale (float or Tensor): standard deviation of the distribution
-            (often referred to as sigma)
-        power (float or Tensor): power of the distribution
+        scale (float or Tensor): scale of the distribution (often referred to as sigma)
+        power (float or Tensor): power :math:`q\in(0,2]` of the distribution (scalar)
+        nu (float or Tensor): tilt :math:`\nu` of the mixing law (broadcasts against the batch shape)
+        rho (float or Tensor): tilt :math:`\rho\ge0` of the mixing law (broadcasts against the batch shape)
     """
-    arg_constraints = {"loc": constraints.real, "scale": constraints.positive, "power": constraints.positive}
+
+    arg_constraints = {"loc": constraints.real, "scale": constraints.positive}
     support = constraints.real
     has_rsample = True
-    _mean_carrier_measure = 0
 
-    @property
-    def mean(self):
-        return self.loc
-
-    @property
-    def mode(self):
-        return self.loc
-
-    @property
-    def stddev(self):
-        return self.scale
-
-    @property
-    def variance(self):
-        return self.stddev.pow(2)
-
-    @property
-    def rescalor(self):
-        return torch.exp((2./self.power*math.log(2) + torch.lgamma(0.5+2./self.power) - math.log(math.pi)/2.)/2.)
-
-    def __init__(self, loc, scale, power=torch.tensor(2.0), validate_args=None):
+    def __init__(
+        self,
+        loc: Union[Tensor, Number],
+        scale: Union[Tensor, Number],
+        power: Union[Tensor, Number] = torch.tensor(2.0),
+        nu: Union[Tensor, Number] = 0.0,
+        rho: Union[Tensor, Number] = 0.0,
+        validate_args: Optional[bool] = None,
+    ):
         self.loc, self.scale = broadcast_all(loc, scale)
         if isinstance(loc, Number) and isinstance(scale, Number):
             batch_shape = torch.Size()
         else:
             batch_shape = self.loc.size()
-        self.power = power
+        self._power = power
+        nu, rho = _as_tilt(nu, self.loc), _as_tilt(rho, self.loc)
+        if nu.numel() == 1 and rho.numel() == 1:
+            nu, rho = nu.reshape(()), rho.reshape(())
+        self.nu, self.rho = nu, rho
+        self._mixing = None
         super().__init__(batch_shape, validate_args=validate_args)
 
-    def confidence(self, alpha=0.05):
-        lower = self.icdf(torch.tensor(alpha/2))
-        upper = self.icdf(torch.tensor(1-alpha/2))
-        return lower, upper
+    # ------------------------------------------------------------------------------------------------ helpers
+    @property
+    def power(self) -> Tensor:
+        return self._power
+
+    @power.setter
+    def power(self, value) -> None:
+        self._power = value
+        self._mixing = None
+
+    @property
+    def mixing(self) -> QExponentialMixing:
+        r"""The (tilted) mixing law :math:`F_q^{(\nu,\rho)}` of the precision :math:`\xi`."""
+        if self._mixing is None:
+            self._mixing = QExponentialMixing(self.power, self.nu, self.rho)
+        return self._mixing
+
+    @property
+    def is_gaussian(self) -> bool:
+        return _is_two(_as_power(self.power))
+
+    @property
+    def is_tilted(self) -> bool:
+        return bool((self.nu.detach() != 0).any() or (self.rho.detach() != 0).any())
+
+    @property
+    def mean(self) -> Tensor:
+        return self.loc
+
+    @property
+    def mode(self) -> Tensor:
+        return self.loc
+
+    @property
+    def stddev(self) -> Tensor:
+        return self.scale
+
+    @property
+    def variance(self) -> Tensor:
+        return self.stddev.pow(2)
+
+    @property
+    def rescalor(self) -> Tensor:
+        r""":math:`\sqrt{\mathbb E[\xi^{-1}]}`: the standard deviation of :math:`x` is `scale * rescalor`."""
+        if self.is_gaussian:
+            return torch.ones((), dtype=self.loc.dtype, device=self.loc.device)
+        if not self.is_tilted:
+            return qexponential_kappa(self.power).sqrt().to(self.loc.dtype)
+        return self.mixing.mean_inverse.sqrt().to(self.loc.dtype)
 
     def expand(self, batch_shape, _instance=None):
         new = self._get_checked_instance(QExponential, _instance)
         batch_shape = torch.Size(batch_shape)
         new.loc = self.loc.expand(batch_shape)
         new.scale = self.scale.expand(batch_shape)
-        new.power = self.power
+        new._power = self.power
+        new.nu, new.rho = self.nu, self.rho
+        if self.nu.dim() > 0:
+            new.nu, new.rho = self.nu.expand(batch_shape), self.rho.expand(batch_shape)
+        new._mixing = None
         super(QExponential, new).__init__(batch_shape, validate_args=False)
         new._validate_args = self._validate_args
         return new
 
-    def sample(self, sample_shape=torch.Size(), rescale=False):
-        shape = self._extended_shape(sample_shape)
-        with torch.no_grad():
-            eps = Chi2(1).sample(shape).to(self.loc.device)**(1./self.power) * _standard_normal(shape, dtype=self.loc.dtype, device=self.loc.device).sign()
-            if rescale: eps /= self.rescalor
-            return self.loc.expand(shape) + eps * self.scale.expand(shape) 
+    def _log_normalizing_constant(self) -> Tensor:
+        q = _as_power(self.power).to(torch.float64)
+        return (1.0 + 1.0 / q) * math.log(2.0) + torch.lgamma(1.0 + 1.0 / q)
 
-    def rsample(self, sample_shape=torch.Size(), rescale=False):
+    # ------------------------------------------------------------------------------------------------ sampling
+    def sample_mixing(self, sample_shape: torch.Size = torch.Size()) -> Tensor:
+        """Draws of the precision :math:`\\xi`, one for each element: a `*sample_shape x *batch_shape` tensor."""
+        shape = self._extended_shape(sample_shape)
+        if self.is_gaussian:
+            return torch.ones(shape, dtype=self.loc.dtype, device=self.loc.device)
+        mixing = self.mixing
+        if mixing.batch_shape == torch.Size():
+            return mixing.rsample(shape).to(self.loc.dtype)
+        return mixing.expand(self.batch_shape).rsample(torch.Size(sample_shape)).to(self.loc.dtype)
+
+    def rsample(self, sample_shape: torch.Size = torch.Size(), rescale: bool = False) -> Tensor:
+        r"""
+        Reparameterized samples :math:`\mu+\sigma z/\sqrt\xi` (divided by :attr:`rescalor` if `rescale`, so that
+        their variance is :math:`\sigma^2`).
+        """
         shape = self._extended_shape(sample_shape)
         eps = _standard_normal(shape, dtype=self.loc.dtype, device=self.loc.device)
-        if self.power!=2: eps = eps.abs()**(2./self.power-1) * eps
-        if rescale: eps /= self.rescalor
+        if not self.is_gaussian:
+            eps = eps / self.sample_mixing(sample_shape).sqrt()
+            if rescale:
+                eps = eps / self.rescalor
         return self.loc + eps * self.scale
 
-    def log_prob(self, value):
+    def sample(self, sample_shape: torch.Size = torch.Size(), rescale: bool = False) -> Tensor:
+        with torch.no_grad():
+            return self.rsample(sample_shape, rescale=rescale)
+
+    # ------------------------------------------------------------------------------------------------ density
+    def log_prob(self, value: Tensor) -> Tensor:
         if self._validate_args:
             self._validate_sample(value)
-        log_scale = (
-            math.log(self.scale) if isinstance(self.scale, Real) else self.scale.log()
-        )
-        scaled_diff = ((value - self.loc) / self.scale).abs()
-        res = -.5* ( scaled_diff**self.power + math.log(2 * math.pi) ) - log_scale
-        if self.power!=2: res += (self.power/2.-1)*scaled_diff.log() + torch.log(self.power/2.)
-        return res
+        z = (value - self.loc) / self.scale
+        log_scale = self.scale.log()
+        if self.is_gaussian:
+            return -0.5 * (z.square() + math.log(2 * math.pi)) - log_scale
+        if not self.is_tilted:
+            q = _as_power(self.power).to(z.dtype)
+            return -0.5 * z.abs().pow(q) - self._log_normalizing_constant().to(z.dtype) - log_scale
+        lm = log_M(self.power, self.nu + 1.0, self.rho + z.square()) - self.mixing.log_normalizer()
+        return lm.to(z.dtype) - 0.5 * math.log(2 * math.pi) - log_scale
 
-    def cdf(self, value):
+    def cdf(self, value: Tensor, num_nodes: int = 64) -> Tensor:
+        r"""
+        CDF: :math:`\frac12+\frac{\mathrm{sign}(z)}2P\big(\frac1q,\frac{|z|^q}2\big)` for the untilted law
+        (:math:`P` the regularized lower incomplete gamma function), and
+        :math:`\mathbb E[\Phi(z\sqrt\xi)]` by a `num_nodes`-point Gauss rule over the tilted mixing law.
+        """
         if self._validate_args:
             self._validate_sample(value)
-        scaled_diff = (value - self.loc) * self.scale.reciprocal()
-        if self.power!=2: scaled_diff *= scaled_diff.abs()**(self.power/2.-1)
-        return 0.5 * (
-            1 + torch.erf(scaled_diff / math.sqrt(2))
+        z = (value - self.loc) / self.scale
+        if self.is_gaussian:
+            return 0.5 * (1 + torch.erf(z / math.sqrt(2)))
+        if not self.is_tilted:
+            q = _as_power(self.power).to(z.dtype)
+            return 0.5 + 0.5 * torch.sign(z) * torch.special.gammainc(1.0 / q, 0.5 * z.abs().pow(q))
+        xi, log_w = self.mixing.gauss_rule(num_nodes)
+        xi, w = xi.to(z.dtype), log_w.exp().to(z.dtype)
+        phi = 0.5 * (1 + torch.erf(z.unsqueeze(-1) * xi.sqrt() / math.sqrt(2)))
+        return (w * phi).sum(-1)
+
+    def icdf(self, value: Tensor, num_iterations: int = 80) -> Tensor:
+        """Inverse CDF by bisection on :meth:`cdf` (exact for :math:`q=2`)."""
+        value = torch.as_tensor(value, dtype=self.loc.dtype, device=self.loc.device)
+        if self.is_gaussian:
+            return self.loc + self.scale * torch.erfinv(2 * value - 1) * math.sqrt(2)
+        shape = torch.broadcast_shapes(value.shape, self.batch_shape)
+        std = self.rescalor.detach()
+        lo = torch.full(shape, -1.0, dtype=self.loc.dtype, device=self.loc.device) * std
+        hi = -lo
+        unit = QExponential(
+            torch.zeros_like(self.loc), torch.ones_like(self.scale), self.power, nu=self.nu, rho=self.rho
         )
+        with torch.no_grad():
+            # bracket
+            for _ in range(200):
+                need = unit.cdf(lo) > value
+                if not need.any():
+                    break
+                lo = torch.where(need, 2 * lo, lo)
+            for _ in range(200):
+                need = unit.cdf(hi) < value
+                if not need.any():
+                    break
+                hi = torch.where(need, 2 * hi, hi)
+            for _ in range(num_iterations):
+                mid = 0.5 * (lo + hi)
+                below = unit.cdf(mid) < value
+                lo = torch.where(below, mid, lo)
+                hi = torch.where(below, hi, mid)
+        return self.loc + self.scale * 0.5 * (lo + hi)
 
-    def icdf(self, value):
-        erfinv = torch.erfinv(2 * value - 1) * math.sqrt(2)
-        if self.power!=2: erfinv *= erfinv.abs()**(2./self.power-1)
-        return self.loc + self.scale * erfinv
+    def confidence(self, alpha: float = 0.05) -> Tuple[Tensor, Tensor]:
+        lower = self.icdf(torch.tensor(alpha / 2))
+        upper = self.icdf(torch.tensor(1 - alpha / 2))
+        return lower, upper
 
-    def entropy(self, exact=False):
-        res = 0.5 + 0.5 * math.log(2 * math.pi) + torch.log(self.scale)
-        if self.power!=2: res += 0.5*(self.power/2.-1) *(2./self.power* Chi2(1).entropy() if exact else 0) - torch.log(self.power/2.)
-        return res
+    def entropy(self, num_nodes: int = 24) -> Tensor:
+        r"""
+        :math:`\log\sigma+\frac1q+\log\big(2^{1+1/q}\Gamma(1+1/q)\big)` for the untilted law; for a tilted law,
+        :math:`-\mathbb E\log p(x)` by a product Gauss rule over :math:`(\xi,z)`.
+        """
+        log_scale = self.scale.log()
+        if self.is_gaussian:
+            return 0.5 + 0.5 * math.log(2 * math.pi) + log_scale
+        q = _as_power(self.power).to(torch.float64)
+        if not self.is_tilted:
+            return (1.0 / q + self._log_normalizing_constant()).to(log_scale.dtype) + log_scale
+        from scipy.special import roots_genlaguerre
 
-    @property
-    def _natural_params(self):
-        if self.power!=2:
-            raise ValueError(f"Q-Exponential distribution with power {self.power} does not belong to exponential family!")
-        else:
-            return (self.loc / self.scale.pow(2), -0.5 * self.scale.pow(2).reciprocal())
+        xi, log_w = self.mixing.gauss_rule(num_nodes)  # mix_batch x K
+        x, w = roots_genlaguerre(num_nodes, -0.5)  # z^2/2 ~ Gamma(1/2)
+        z2 = torch.as_tensor(2.0 * x, dtype=torch.float64, device=xi.device)
+        log_wz = torch.log(torch.as_tensor(w, dtype=torch.float64, device=xi.device)) - math.lgamma(0.5)
+        r = z2 / xi.to(torch.float64).unsqueeze(-1)
+        nu = self.nu.to(torch.float64).unsqueeze(-1).unsqueeze(-1)
+        rho = self.rho.to(torch.float64).unsqueeze(-1).unsqueeze(-1)
+        lm = log_M(self.power, nu + 1.0, rho + r)
+        e_lm = (torch.exp(log_w.to(torch.float64).unsqueeze(-1) + log_wz) * lm).sum((-1, -2))
+        h = 0.5 * math.log(2 * math.pi) - e_lm + self.mixing.log_normalizer().to(torch.float64)
+        return h.to(log_scale.dtype) + log_scale
 
-    def _log_normalizer(self, x, y):
-        if self.power!=2:
-            raise ValueError(f"Q-Exponential distribution with power {self.power} does not belong to exponential family!")
-        else:
-            return -0.25 * x.pow(2) / y + 0.5 * torch.log(-math.pi / y)
+    def __repr__(self) -> str:
+        return f"QExponential(loc: {self.loc.size()}, scale: {self.scale.size()}, power: {self.power})"
 
 
 @register_kl(QExponential, QExponential)
-def _kl_qexponential_qexponential(p, q, exact=False):
+def _kl_qexponential_qexponential(p: QExponential, q: QExponential) -> Tensor:
+    r"""
+    KL divergence of the joint laws of :math:`(x,\xi)` under the shared-mixing coupling (an upper bound of the
+    KL divergence of the marginals, exact for :math:`q=2`):
+    :math:`\mathrm{KL}(F_p\Vert F_q)+\frac12\big[\frac{\sigma_p^2}{\sigma_q^2}-1-\log\frac{\sigma_p^2}{\sigma_q^2}
+    +\mathbb E_p[\xi]\frac{(\mu_p-\mu_q)^2}{\sigma_q^2}\big]`.
+    """
     var_ratio = (p.scale / q.scale).pow(2)
     t1 = ((p.loc - q.loc) / q.scale).pow(2)
-    res = 0.5 * ((var_ratio + t1).pow(q.power/2.) - 1 - var_ratio.log())
-    if q.power!=2: res += 0.5 * ( -(q.power/2.-1)*torch.log(var_ratio + t1) + (p.power/2.-1) * (-2./p.power*Chi2(1).entropy() if exact else 0) )
-    return res
+    res = 0.5 * (var_ratio - 1 - var_ratio.log())
+    if p.is_gaussian and q.is_gaussian:
+        return res + 0.5 * t1
+    e_xi = p.mixing.mean.to(res.dtype)
+    res = res + torch.where(t1 == 0, torch.zeros_like(t1), 0.5 * e_xi * t1)
+    return res + kl_divergence(p.mixing, q.mixing).to(res.dtype)

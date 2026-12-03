@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 from typing import Any, Optional, Tuple, Union
 
 import torch
@@ -19,7 +21,8 @@ from torch import Tensor
 from ..constraints import GreaterThan, Interval
 from ..distributions import base_distributions, QExponential, MultitaskMultivariateQExponential, Distribution
 from ..lazy import LazyEvaluatedKernelTensor
-from ..likelihoods import _QExponentialLikelihoodBase, Likelihood
+from .likelihood import Likelihood
+from .qexponential_likelihood import _QExponentialLikelihoodBase, _mixing_kwargs
 from ..priors import Prior
 from .noise_models import FixedNoise, MultitaskHomoskedasticNoise, Noise
 
@@ -43,7 +46,7 @@ class _MultitaskQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
         num_tasks: int,
         noise_covar: Union[Noise, FixedNoise],
         rank: int = 0,
-        task_correlation_prior: Optional[Prior] = None,
+        task_correlation_prior: Prior | None = None,
         batch_shape: torch.Size = torch.Size(),
         **kwargs: Any,
     ) -> None:
@@ -102,7 +105,7 @@ class _MultitaskQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
             :obj:`~linear_operator.operators.LinearOperator` with
             :math:`\mathbf D_{t} \otimes \mathbf I_{n}` and :math:`\sigma^{2} \mathbf I_{nt}` added.
         """
-        mean, covar, power = function_dist.mean, function_dist.lazy_covariance_matrix, function_dist.power
+        mean, covar = function_dist.mean, function_dist.lazy_covariance_matrix
 
         # ensure that sumKroneckerLT is actually called
         if isinstance(covar, LazyEvaluatedKernelTensor):
@@ -113,10 +116,12 @@ class _MultitaskQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
         )
         covar = covar + covar_kron_lt
 
-        return function_dist.__class__(mean, covar, power, interleaved=function_dist._interleaved)
+        return function_dist.__class__(
+            mean, covar, interleaved=function_dist._interleaved, **_mixing_kwargs(function_dist, self.power)
+        )
 
     def _shaped_noise_covar(
-        self, shape: torch.Size, add_noise: Optional[bool] = True, interleaved: bool = True, *params: Any, **kwargs: Any
+        self, shape: torch.Size, add_noise: bool | None = True, interleaved: bool = True, *params: Any, **kwargs: Any
     ) -> LinearOperator:
         if not self.has_task_noise:
             noise = ConstantDiagLinearOperator(self.noise, diag_shape=shape[-2] * self.num_tasks)
@@ -197,9 +202,9 @@ class MultitaskQExponentialLikelihood(_MultitaskQExponentialLikelihoodBase):
         num_tasks: int,
         rank: int = 0,
         batch_shape: torch.Size = torch.Size(),
-        task_prior: Optional[Prior] = None,
-        noise_prior: Optional[Prior] = None,
-        noise_constraint: Optional[Interval] = None,
+        task_prior: Prior | None = None,
+        noise_prior: Prior | None = None,
+        noise_constraint: Interval | None = None,
         has_global_noise: bool = True,
         has_task_noise: bool = True,
         **kwargs: Any,
@@ -246,31 +251,31 @@ class MultitaskQExponentialLikelihood(_MultitaskQExponentialLikelihoodBase):
         self.has_task_noise = has_task_noise
 
     @property
-    def noise(self) -> Optional[Tensor]:
+    def noise(self) -> Tensor | None:
         return self.raw_noise_constraint.transform(self.raw_noise)
 
     @noise.setter
-    def noise(self, value: Union[float, Tensor]) -> None:
+    def noise(self, value: float | Tensor) -> None:
         self._set_noise(value)
 
     @property
-    def task_noises(self) -> Optional[Tensor]:
+    def task_noises(self) -> Tensor | None:
         if self.rank == 0:
             return self.raw_task_noises_constraint.transform(self.raw_task_noises)
         else:
             raise AttributeError("Cannot set diagonal task noises when covariance has ", self.rank, ">0")
 
     @task_noises.setter
-    def task_noises(self, value: Union[float, Tensor]) -> None:
+    def task_noises(self, value: float | Tensor) -> None:
         if self.rank == 0:
             self._set_task_noises(value)
         else:
             raise AttributeError("Cannot set diagonal task noises when covariance has ", self.rank, ">0")
 
-    def _set_noise(self, value: Union[float, Tensor]) -> None:
+    def _set_noise(self, value: float | Tensor) -> None:
         self.initialize(raw_noise=self.raw_noise_constraint.inverse_transform(value))
 
-    def _set_task_noises(self, value: Union[float, Tensor]) -> None:
+    def _set_task_noises(self, value: float | Tensor) -> None:
         self.initialize(raw_task_noises=self.raw_task_noises_constraint.inverse_transform(value))
 
     @property

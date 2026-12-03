@@ -5,7 +5,13 @@ import warnings
 import torch
 from linear_operator.operators import RootLinearOperator
 
-from ..distributions import MultitaskMultivariateQExponential, MultivariateQExponential 
+from ..distributions import (
+    LegacyMultitaskMultivariateQExponential,
+    LegacyMultivariateQExponential,
+    MultitaskMultivariateQExponential,
+    MultivariateQExponential,
+)
+from ..models.exact_prediction_strategies import _prior_kwargs
 from ..module import Module
 from ._variational_strategy import _VariationalStrategy
 
@@ -54,6 +60,11 @@ class UncorrelatedMultitaskVariationalStrategy(_VariationalStrategy):
         See :class:`LMCVariationalStrategy`.
         """
         function_dist = self.base_variational_strategy(x, prior=prior, **kwargs)
+        multitask_class = (
+            LegacyMultitaskMultivariateQExponential
+            if isinstance(function_dist, LegacyMultivariateQExponential)
+            else MultitaskMultivariateQExponential
+        )
 
         if task_indices is None:
             # Every data point will get an output for each task
@@ -63,9 +74,9 @@ class UncorrelatedMultitaskVariationalStrategy(_VariationalStrategy):
                 or self.task_dim < 0
                 and self.task_dim + len(function_dist.batch_shape) < 0
             ):
-                return MultitaskMultivariateQExponential.from_repeated_qep(function_dist, num_tasks=self.num_tasks)
+                return multitask_class.from_repeated_qep(function_dist, num_tasks=self.num_tasks)
             else:
-                function_dist = MultitaskMultivariateQExponential.from_batch_qep(function_dist, task_dim=self.task_dim)
+                function_dist = multitask_class.from_batch_qep(function_dist, task_dim=self.task_dim)
                 assert function_dist.event_shape[-1] == self.num_tasks
                 return function_dist
 
@@ -88,7 +99,7 @@ class UncorrelatedMultitaskVariationalStrategy(_VariationalStrategy):
 
             mean = (function_dist.mean * task_mask).sum(task_dim)
             covar = (function_dist.lazy_covariance_matrix * RootLinearOperator(task_mask[..., None])).sum(task_dim)
-            return MultivariateQExponential(mean, covar, power=function_dist.power)
+            return function_dist.__class__(mean, covar, **_prior_kwargs(function_dist))
 
 
 class MultitaskVariationalStrategy(UncorrelatedMultitaskVariationalStrategy):

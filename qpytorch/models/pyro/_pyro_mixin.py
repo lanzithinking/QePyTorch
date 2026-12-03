@@ -1,11 +1,34 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import pyro
 import torch
 
-# from .distributions import QExponential
 
-class _PyroMixin(object):
+
+def _marginal_function_dist(function_dist):
+    r"""
+    The (independent) univariate marginals of `function_dist`, as a Pyro distribution: Normal for a
+    MultivariateNormal, :class:`~qpytorch.distributions.QExponential` (with the mixing law, including any tilt, of
+    `function_dist`) for a consistent MultivariateQExponential, and
+    :class:`~qpytorch.distributions.LegacyQExponential` for a legacy one.
+    """
+    from ...distributions import LegacyMultivariateQExponential, LegacyQExponential, MultivariateQExponential
+
+    num_event_dims = len(function_dist.event_shape) - 1
+    if isinstance(function_dist, MultivariateQExponential):
+        marginal = function_dist.to_marginal_dist()
+    elif isinstance(function_dist, LegacyMultivariateQExponential):
+        marginal = LegacyQExponential(
+            loc=function_dist.mean, scale=function_dist.stddev, power=function_dist.power
+        )
+    else:
+        marginal = pyro.distributions.Normal(loc=function_dist.mean, scale=function_dist.stddev)
+    return marginal.to_event(num_event_dims)
+
+
+class _PyroMixin:
     def pyro_guide(self, input, beta=1.0, name_prefix=""):
         # Inducing values q(u)
         with pyro.poutine.scale(scale=beta):
@@ -15,14 +38,7 @@ class _PyroMixin(object):
 
         # Draw samples from q(f)
         function_dist = self(input, prior=False)
-        if 'Normal' in input.__class__.__name__:
-            function_dist = pyro.distributions.Normal(loc=function_dist.mean, scale=function_dist.stddev).to_event(
-                len(function_dist.event_shape) - 1
-            )
-        elif 'QExponential' in input.__class__.__name__:
-            function_dist = pyro.distributions.QExponential(loc=function_dist.mean, scale=function_dist.stddev, power=function_dist.power).to_event(
-                len(function_dist.event_shape) - 1
-            )
+        function_dist = _marginal_function_dist(function_dist)
         return function_dist.mask(False)
 
     def pyro_model(self, input, beta=1.0, name_prefix=""):
@@ -46,12 +62,5 @@ class _PyroMixin(object):
 
         # Draw samples from p(f)
         function_dist = self(input, prior=True)
-        if 'Normal' in input.__class__.__name__:
-            function_dist = pyro.distributions.Normal(loc=function_dist.mean, scale=function_dist.stddev).to_event(
-                len(function_dist.event_shape) - 1
-            )
-        elif 'QExponential' in input.__class__.__name__:
-            function_dist = pyro.distributions.QExponential(loc=function_dist.mean, scale=function_dist.stddev, power=function_dist.power).to_event(
-                len(function_dist.event_shape) - 1
-            )
+        function_dist = _marginal_function_dist(function_dist)
         return function_dist.mask(False)

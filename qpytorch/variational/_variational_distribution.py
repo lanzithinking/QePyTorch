@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
+import math
+import warnings
 from typing import Union
 
 from abc import ABC, abstractmethod
 
 import torch
+from gpytorch.utils.warnings import OldVersionWarning
 
-from ..distributions import Distribution, MultivariateNormal, MultivariateQExponential
+from ..constraints import Positive
+from ..distributions import Distribution, LegacyMultivariateQExponential, MultivariateNormal, MultivariateQExponential
 from ..module import Module
 
 
@@ -14,15 +20,123 @@ class _VariationalDistribution(Module, ABC):
     r"""
     Abstract base class for all Variational Distributions.
 
+    For a Q-exponential process (when `power` is given to a subclass), the variational distribution of the
+    consistent Q-EP is the augmented family
+
+    .. math::
+        q(\mathbf u, \xi) = q(\xi)\, \mathcal N(\mathbf m, \mathbf S/\xi), \qquad
+        q(\xi) = F_q^{(\nu,\rho)},
+
+    whose marginal :math:`q(\mathbf u)` is the tilted :class:`~qpytorch.distributions.MultivariateQExponential`
+    :math:`\textrm{q-ED}(\mathbf m,\mathbf S;\nu,\rho)`. The tilt :math:`(\nu,\rho)` of the mixing law is
+    learned (positive parameters `variational_nu`, `variational_rho`); the tilted family contains the optimal
+    :math:`q(\xi)` for Q-EP regression. By default one mixing variable is shared by the batch of the variational
+    distribution (marginally identical, uncorrelated latent functions); pass `mixing_batch_shape=batch_shape` for
+    independent mixing variables. The legacy variational distributions
+    (:mod:`qpytorch.variational.legacy_variational_distribution`) give the legacy Q-EP (Li et al., 2023) instead.
+
     :ivar torch.dtype dtype: The dtype of the VariationalDistribution parameters
     :ivar torch.dtype device: The device of the VariationalDistribution parameters
     """
+
+    _legacy: bool = False  # True for the variational distributions of the legacy Q-EP
 
     def __init__(self, num_inducing_points: int, batch_shape: torch.Size = torch.Size([]), mean_init_std: float = 1e-3):
         super().__init__()
         self.num_inducing_points = num_inducing_points
         self.batch_shape = batch_shape
         self.mean_init_std = mean_init_std
+
+    def _register_qep(self, kwargs: dict) -> None:
+        r"""
+        Read the Q-EP options from `kwargs`: `power` (the power :math:`q` of the Q-EP), and for the consistent Q-EP
+        `mixing_batch_shape` (shape of the tilt, default `torch.Size([])`: one mixing variable for the batch),
+        `nu_init` and `rho_init` (initial tilt, default 1 and 1). Registers the learnable tilt.
+        """
+        mixing_batch_shape = torch.Size(kwargs.pop("mixing_batch_shape", torch.Size([])))
+        nu_init = float(kwargs.pop("nu_init", 1.0))
+        rho_init = float(kwargs.pop("rho_init", 1.0))
+        if "power" not in kwargs:
+            return
+        self.power = kwargs.pop("power")
+        if self._legacy or float(torch.as_tensor(self.power)) == 2.0:  # no mixing variable for q = 2
+            return
+        log_tilt = Positive(transform=torch.exp, inv_transform=torch.log)
+        self.register_parameter(
+            name="raw_variational_nu", parameter=torch.nn.Parameter(torch.full(mixing_batch_shape, math.log(nu_init)))
+        )
+        self.register_parameter(
+            name="raw_variational_rho",
+            parameter=torch.nn.Parameter(torch.full(mixing_batch_shape, math.log(rho_init))),
+        )
+        self.register_constraint("raw_variational_nu", log_tilt)
+        self.register_constraint("raw_variational_rho", Positive(transform=torch.exp, inv_transform=torch.log))
+
+    def _unregister_tilt(self) -> None:
+        """Remove the learnable tilt (for a variational distribution whose mixing law is that of another one)."""
+        for name in ("raw_variational_nu", "raw_variational_rho"):
+            if hasattr(self, name):
+                delattr(self, name)
+            if hasattr(self, f"{name}_constraint"):
+                delattr(self, f"{name}_constraint")
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ) -> None:
+        # checkpoints of QPyTorch <= 0.2 (legacy Q-EP) have no tilt: keep the initial tilt of q(xi)
+        missing = [
+            name for name in ("raw_variational_nu", "raw_variational_rho")
+            if hasattr(self, name) and prefix + name not in state_dict
+        ]
+        if missing:
+            warnings.warn(
+                f"The state dict has no tilt {missing} of the variational mixing law (it was saved by QPyTorch <= 0.2,"
+                " for the legacy Q-EP); the initial tilt is kept.",
+                OldVersionWarning,
+            )
+            for name in missing:
+                state_dict[prefix + name] = getattr(self, name).detach().clone()
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+    @property
+    def is_qep(self) -> bool:
+        """True if this is the variational distribution of a Q-EP."""
+        return hasattr(self, "power")
+
+    @property
+    def variational_nu(self) -> torch.Tensor:
+        r"""The tilt :math:`\nu` of the variational mixing law :math:`q(\xi)=F_q^{(\nu,\rho)}` (consistent Q-EP)."""
+        return self.raw_variational_nu_constraint.transform(self.raw_variational_nu)
+
+    @variational_nu.setter
+    def variational_nu(self, value) -> None:
+        self.initialize(raw_variational_nu=self.raw_variational_nu_constraint.inverse_transform(torch.as_tensor(value)))
+
+    @property
+    def variational_rho(self) -> torch.Tensor:
+        r"""The tilt :math:`\rho` of the variational mixing law :math:`q(\xi)=F_q^{(\nu,\rho)}` (consistent Q-EP)."""
+        return self.raw_variational_rho_constraint.transform(self.raw_variational_rho)
+
+    @variational_rho.setter
+    def variational_rho(self, value) -> None:
+        self.initialize(
+            raw_variational_rho=self.raw_variational_rho_constraint.inverse_transform(torch.as_tensor(value))
+        )
+
+    @property
+    def mixing_tilt(self) -> dict:
+        r"""The tilt `{"nu": ..., "rho": ...}` of :math:`q(\xi)` (empty unless this is a consistent Q-EP)."""
+        if not hasattr(self, "raw_variational_nu"):
+            return {}
+        return {"nu": self.variational_nu, "rho": self.variational_rho}
+
+    def _qep(self, mean, covar) -> Union[MultivariateQExponential, LegacyMultivariateQExponential]:
+        """The Q-EP variational distribution with the given mean and (scale) covariance."""
+        if self._legacy:
+            return LegacyMultivariateQExponential(mean, covar, power=self.power)
+        return MultivariateQExponential(mean, covar, power=self.power, **self.mixing_tilt)
 
     @property
     def device(self) -> torch.device:

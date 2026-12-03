@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 
-from typing import Any, Optional, Union
+from __future__ import annotations
+
+from typing import Any, Union
 
 import torch
-from jaxtyping import Float
 from linear_operator import to_dense
 from linear_operator.operators import DiagLinearOperator, LinearOperator, TriangularLinearOperator
 from linear_operator.utils.cholesky import psd_safe_cholesky
 from torch import LongTensor, Tensor
 
-from ..distributions import MultivariateNormal, MultivariateQExponential
+from ..distributions import MultivariateNormal, MultivariateQExponential, QExponentialMixing
+from ._variational_strategy import _count_shared_mixing_once
 from ..models import ApproximateGP, ApproximateQEP, ExactGP, ExactQEP
 from ..module import Module
 from gpytorch.utils.errors import CachingError
@@ -78,12 +80,12 @@ class NNVariationalStrategy(UnwhitenedVariationalStrategy):
     def __init__(
         self,
         model: Union[ApproximateGP, ApproximateQEP],
-        inducing_points: Float[Tensor, "... M D"],
-        variational_distribution: Float[_VariationalDistribution, "... M"],
+        inducing_points: Tensor,  # shape: (..., M, D)
+        variational_distribution: _VariationalDistribution,  # shape: (..., M)
         k: int,
-        training_batch_size: Optional[int] = None,
-        jitter_val: Optional[float] = 1e-3,
-        compute_full_kl: Optional[bool] = False,
+        training_batch_size: int | None = None,
+        jitter_val: float | None = 1e-3,
+        compute_full_kl: bool | None = False,
     ):
         assert isinstance(
             variational_distribution, MeanFieldVariationalDistribution
@@ -121,24 +123,29 @@ class NNVariationalStrategy(UnwhitenedVariationalStrategy):
 
     @property
     @cached(name="prior_distribution_memo")
-    def prior_distribution(self) -> Union[Float[MultivariateNormal, "... M"], Float[MultivariateQExponential, "... M"]]:
+    def prior_distribution(self) -> Union[MultivariateNormal, MultivariateQExponential]:  # shape: (..., M)
         out = self.model.forward(self.inducing_points)
         if hasattr(self.model, 'power'):
-            res = MultivariateQExponential(out.mean, out.lazy_covariance_matrix.add_jitter(self.jitter_val), power=self.model.power)
+            res = self._qep(out.mean, out.lazy_covariance_matrix.add_jitter(self.jitter_val))
         else:
             res = MultivariateNormal(out.mean, out.lazy_covariance_matrix.add_jitter(self.jitter_val))
         return res
 
     def _cholesky_factor(
-        self, induc_induc_covar: Float[LinearOperator, "... M M"]
-    ) -> Float[TriangularLinearOperator, "... M M"]:
+        self,
+        induc_induc_covar: LinearOperator,  # shape: (..., M, M)
+    ) -> TriangularLinearOperator:  # shape: (..., M, M)
         # Uncached version
         L = psd_safe_cholesky(to_dense(induc_induc_covar))
         return TriangularLinearOperator(L)
 
     def __call__(
-        self, x: Float[Tensor, "... N D"], prior: bool = False, **kwargs: Any
-    ) -> Union[Float[MultivariateNormal, "... N"], Float[MultivariateQExponential, "... N"]]:
+        self,
+        x: Tensor,  # shape: (..., N, D)
+        prior: bool = False,
+        diag: bool = True,
+        **kwargs: Any,
+    ) -> Union[MultivariateNormal, MultivariateQExponential]:  # shape: (..., N)
         # If we're in prior mode, then we're done!
         if prior:
             return self.model.forward(x, **kwargs)
@@ -180,12 +187,15 @@ class NNVariationalStrategy(UnwhitenedVariationalStrategy):
 
     def forward(
         self,
-        x: Float[Tensor, "... N D"],
-        inducing_points: Float[Tensor, "... M D"],
-        inducing_values: Float[Tensor, "... M"],
-        variational_inducing_covar: Optional[Float[LinearOperator, "... M M"]] = None,
+        x: Tensor,  # shape: (..., N, D)
+        inducing_points: Tensor,  # shape: (..., M, D)
+        inducing_values: Tensor,  # shape: (..., M)
+        variational_inducing_covar: LinearOperator | None = None,  # shape: (..., M, M)
+        diag: bool = True,
         **kwargs: Any,
-    ) -> Union[Float[MultivariateNormal, "... N"], Float[MultivariateQExponential, "... N"]]:
+    ) -> Union[MultivariateNormal, MultivariateQExponential]:  # shape: (..., N)
+        # TODO: This method needs to return the full covariance in eval mode, not just the predictive variance.
+        # TODO: Use `diag` to control when to compute the variance vs. covariance in train mode.
         if self.training:
             # In training mode, note that the full inducing points set = full training dataset
             # Users have the option to choose input None or a tensor of training data for x
@@ -282,16 +292,16 @@ class NNVariationalStrategy(UnwhitenedVariationalStrategy):
 
         # Return the distribution
         if hasattr(self.model, 'power'):
-            return MultivariateQExponential(predictive_mean, DiagLinearOperator(predictive_var), power=self.model.power)
+            return self._qep(predictive_mean, DiagLinearOperator(predictive_var), tilted=True)
         else:
             return MultivariateNormal(predictive_mean, DiagLinearOperator(predictive_var))
 
     def get_fantasy_model(
         self,
-        inputs: Float[Tensor, "... N D"],
-        targets: Float[Tensor, "... N"],
-        mean_module: Optional[Module] = None,
-        covar_module: Optional[Module] = None,
+        inputs: Tensor,  # shape: (..., N, D)
+        targets: Tensor,  # shape: (..., N)
+        mean_module: Module | None = None,
+        covar_module: Module | None = None,
         **kwargs,
     ) -> Union[ExactGP, ExactQEP]:
         raise NotImplementedError(
@@ -319,7 +329,7 @@ class NNVariationalStrategy(UnwhitenedVariationalStrategy):
             self._set_training_iterator()
         return self.current_training_indices
 
-    def _firstk_kl_helper(self) -> Float[Tensor, "..."]:
+    def _firstk_kl_helper(self) -> Tensor:  # shape: (...)
         # Compute the KL divergence for first k inducing points
         train_x_firstk = self.inducing_points[..., : self.k, :]
         full_output = self.model.forward(train_x_firstk)
@@ -328,7 +338,7 @@ class NNVariationalStrategy(UnwhitenedVariationalStrategy):
 
         induc_induc_covar = induc_induc_covar.add_jitter(self.jitter_val)
         if hasattr(self.model, 'power'):
-            prior_dist = MultivariateQExponential(induc_mean, induc_induc_covar, power=self.model.power)
+            prior_dist = self._qep(induc_mean, induc_induc_covar)
         else:
             prior_dist = MultivariateNormal(induc_mean, induc_induc_covar)
 
@@ -337,13 +347,16 @@ class NNVariationalStrategy(UnwhitenedVariationalStrategy):
         variational_inducing_covar = DiagLinearOperator(variational_covar_fisrtk)
 
         if hasattr(self.model, 'power'):
-            variational_distribution = MultivariateQExponential(inducing_values, variational_inducing_covar, power=self.model.power)
+            variational_distribution = self._qep(inducing_values, variational_inducing_covar, tilted=True)
         else:
             variational_distribution = MultivariateNormal(inducing_values, variational_inducing_covar)
         kl = torch.distributions.kl.kl_divergence(variational_distribution, prior_dist)  # model_batch_shape
-        return kl
+        return _count_shared_mixing_once(kl, variational_distribution, prior_dist)
 
-    def _stochastic_kl_helper(self, kl_indices: Float[Tensor, "n_batch"]) -> Float[Tensor, "..."]:  # noqa: F821
+    def _stochastic_kl_helper(
+        self,
+        kl_indices: Tensor,  # shape: (n_batch,)
+    ) -> Tensor:  # shape: (...)
         # Compute the KL divergence for a mini batch of the rest M-k inducing points
         # See paper appendix for kl breakdown
         kl_bs = len(kl_indices)  # training_batch_size
@@ -441,18 +454,29 @@ class NNVariationalStrategy(UnwhitenedVariationalStrategy):
             (inducing_variational_mean - inducing_prior_mean - Bj_m_nearest_neighbors) ** 2 / F, dim=-1
         )
 
-        trace_plus_invquad_form = trace_term + invquad_term
-        if hasattr(self.model, 'power'): trace_plus_invquad_form = trace_plus_invquad_form**(self.model.power/2.)
-        kl = (logdet_p - logdet_q - kl_bs + trace_plus_invquad_form) * (1.0 / 2)
-        if hasattr(self.model, 'power') and self.model.power!=2:
-            kl -= kl_bs*(1.0/2-1./self.model.power)*(torch.log(trace_plus_invquad_form)+torch.distributions.Chi2(kl_bs).entropy())
+        if hasattr(self.model, 'power') and self._legacy_qep:
+            # legacy Q-EP (Li et al., 2023)
+            trace_plus_invquad_form = (trace_term + invquad_term) ** (self.model.power / 2.0)
+            kl = (logdet_p - logdet_q - kl_bs + trace_plus_invquad_form) * (1.0 / 2)
+            if self.model.power != 2:
+                kl -= kl_bs * (1.0 / 2 - 1.0 / self.model.power) * (
+                    torch.log(trace_plus_invquad_form) + torch.distributions.Chi2(kl_bs).entropy()
+                )
+        else:
+            if hasattr(self.model, 'power'):
+                # consistent Q-EP: the augmented KL scales the mean term by E_q[xi]; KL(q(xi)||p(xi)) is counted once,
+                # in the KL of the first k inducing points
+                tilt = self._variational_distribution.mixing_tilt
+                e_xi = QExponentialMixing(self.model.power, **tilt).mean.to(invquad_term.dtype)
+                invquad_term = e_xi * invquad_term
+            kl = (logdet_p - logdet_q - kl_bs + trace_term + invquad_term) * (1.0 / 2)
         assert kl.shape == self._batch_shape, kl.shape
 
         return kl
 
     def _kl_divergence(
-        self, kl_indices: Optional[LongTensor] = None, batch_size: Optional[int] = None
-    ) -> Float[Tensor, "..."]:
+        self, kl_indices: LongTensor | None = None, batch_size: int | None = None
+    ) -> Tensor:  # shape: (...)
         if self.compute_full_kl or (self._total_training_batches == 1):
             if batch_size is None:
                 batch_size = self.training_batch_size
@@ -472,13 +496,13 @@ class NNVariationalStrategy(UnwhitenedVariationalStrategy):
                 kl = self._stochastic_kl_helper(kl_indices) * self.M / len(kl_indices)
         return kl
 
-    def kl_divergence(self) -> Float[Tensor, "..."]:
+    def kl_divergence(self) -> Tensor:  # shape: (...)
         try:
             return pop_from_cache(self, "kl_divergence_memo")
         except CachingError:
             raise RuntimeError("KL Divergence of variational strategy was called before nearest neighbors were set.")
 
-    def _compute_nn(self) -> "NNVariationalStrategy":
+    def _compute_nn(self) -> NNVariationalStrategy:
         with torch.no_grad():
             inducing_points_fl = self.inducing_points.data.float()
             self.nn_util.set_nn_idx(inducing_points_fl)

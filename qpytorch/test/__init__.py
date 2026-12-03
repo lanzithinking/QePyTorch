@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 from gpytorch.test.base_test_case import BaseTestCase
 from gpytorch.test.base_keops_test_case import BaseKeOpsTestCase
 from gpytorch.test.base_kernel_test_case import BaseKernelTestCase

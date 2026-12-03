@@ -219,6 +219,20 @@ Specialty Kernels
 .. autoclass:: Matern52KernelGradGrad
    :members:
 
+:hlmod:`QExponentialSymmetrizedKLKernel`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: QExponentialSymmetrizedKLKernel
+   :members:
+
+
+:hlmod:`LegacyQExponentialSymmetrizedKLKernel`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LegacyQExponentialSymmetrizedKLKernel
+   :members:
+
+
 Kernels for Scalable GP/QEP Regression Methods
 -----------------------------------------------
 

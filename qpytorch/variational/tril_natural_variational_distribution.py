@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
 from typing import Tuple, Union
 
 import torch
@@ -61,7 +62,7 @@ class TrilNaturalVariationalDistribution(_NaturalVariationalDistribution):
         self.register_parameter(name="natural_vec", parameter=torch.nn.Parameter(scaled_mean_init))
         self.register_parameter(name="natural_tril_mat", parameter=torch.nn.Parameter(neg_prec_init))
         
-        if 'power' in kwargs: self.power = kwargs.pop('power')
+        self._register_qep(kwargs)
 
     def forward(self) -> Distribution:
         mean, chol_covar = _TrilNaturalToMuVarSqrt.apply(self.natural_vec, self.natural_tril_mat)
@@ -69,7 +70,7 @@ class TrilNaturalVariationalDistribution(_NaturalVariationalDistribution):
         if not hasattr(self, 'power'):
             return MultivariateNormal(mean, covar)
         else:
-            return MultivariateQExponential(mean, covar, power=self.power)
+            return self._qep(mean, covar)
 
     def initialize_variational_distribution(self, prior_dist: Union[MultivariateNormal, MultivariateQExponential]) -> None:
         prior_cov = prior_dist.lazy_covariance_matrix
@@ -85,20 +86,20 @@ class TrilNaturalVariationalDistribution(_NaturalVariationalDistribution):
 
 class _TrilNaturalToMuVarSqrt(torch.autograd.Function):
     @staticmethod
-    def _forward(nat_mean: Tensor, tril_nat_covar: Tensor) -> Tuple[Tensor, Tensor]:
+    def _forward(nat_mean: Tensor, tril_nat_covar: Tensor) -> tuple[Tensor, Tensor]:
         L = _triangular_inverse(tril_nat_covar, upper=False)
         mu = L @ (L.transpose(-1, -2) @ nat_mean.unsqueeze(-1))
         return mu.squeeze(-1), L
         # return nat_mean, L
 
     @staticmethod
-    def forward(ctx: FunctionCtx, nat_mean: Tensor, tril_nat_covar: Tensor) -> Tuple[Tensor, Tensor]:
+    def forward(ctx: FunctionCtx, nat_mean: Tensor, tril_nat_covar: Tensor) -> tuple[Tensor, Tensor]:
         mu, L = _TrilNaturalToMuVarSqrt._forward(nat_mean, tril_nat_covar)
         ctx.save_for_backward(mu, L, tril_nat_covar)
         return mu, L
 
     @staticmethod
-    def backward(ctx: FunctionCtx, dout_dmu: Tensor, dout_dL: Tensor) -> Tuple[Tensor, Tensor]:
+    def backward(ctx: FunctionCtx, dout_dmu: Tensor, dout_dL: Tensor) -> tuple[Tensor, Tensor]:
         mu, L, C = ctx.saved_tensors
         dout_dnat1, dout_dnat2 = _NaturalToMuVarSqrt._backward(dout_dmu, dout_dL, mu, L, C)
         """

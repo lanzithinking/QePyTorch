@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 from typing import Union
 
 import torch
 
-from ..distributions import Delta, Distribution, MultivariateNormal, MultivariateQExponential
+from ..distributions import Delta, Distribution, MultivariateNormal, MultivariateQExponential, QExponentialMixing
 from ._variational_distribution import _VariationalDistribution
 
 
 class DeltaVariationalDistribution(_VariationalDistribution):
-    """
+    r"""
     This :obj:`~qpytorch.variational._VariationalDistribution` object replaces a variational distribution
     with a single particle. It is equivalent to doing MAP inference.
 
@@ -32,9 +34,19 @@ class DeltaVariationalDistribution(_VariationalDistribution):
         mean_init = torch.zeros(num_inducing_points)
         mean_init = mean_init.repeat(*batch_shape, 1)
         self.register_parameter(name="variational_mean", parameter=torch.nn.Parameter(mean_init))
+        self._register_qep(kwargs)
 
     def forward(self) -> Distribution:
-        return Delta(self.variational_mean)
+        r"""
+        The point mass at the variational mean. For the consistent Q-EP the variational family is
+        :math:`q(\mathbf u,\xi)=q(\xi)\,\delta_{\mathbf m}(\mathbf u)` with a learned tilt of :math:`q(\xi)`, which is
+        attached to the returned distribution as its `mixing` attribute (MAP in :math:`\mathbf u`, variational in
+        :math:`\xi`).
+        """
+        delta = Delta(self.variational_mean)
+        if self.is_qep and not self._legacy and self.mixing_tilt:
+            delta.mixing = QExponentialMixing(self.power, **self.mixing_tilt)
+        return delta
 
     def initialize_variational_distribution(self, prior_dist: Union[MultivariateNormal, MultivariateQExponential]) -> None:
         self.variational_mean.data.copy_(prior_dist.mean)

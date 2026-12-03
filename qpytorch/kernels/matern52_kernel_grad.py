@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import math
 
 import torch
@@ -97,7 +99,7 @@ class Matern52KernelGrad(MaternKernel):
 
         # remove nu in case it was set
         kwargs.pop("nu", None)
-        super(Matern52KernelGrad, self).__init__(nu=2.5, **kwargs)
+        super().__init__(nu=2.5, **kwargs)
         self._interleaved = kwargs.pop('interleaved', True)
 
     def forward(self, x1, x2, diag=False, **params):
@@ -179,7 +181,7 @@ class Matern52KernelGrad(MaternKernel):
                 raise RuntimeError("diag=True only works when x1 == x2")
 
             # nu is set to 2.5
-            kernel_diag = super(Matern52KernelGrad, self).forward(x1, x2, diag=True)
+            kernel_diag = super().forward(x1, x2, diag=True)
             grad_diag = (
                 five_thirds * torch.ones(*batch_shape, n2, d, device=x1.device, dtype=x1.dtype)
             ) / lengthscale**2

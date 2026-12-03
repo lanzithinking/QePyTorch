@@ -19,6 +19,8 @@ Inherited from GPyTorch, Q<sup style="font-size: 0.5em;">&#9428;</sup>PyTorch ha
 Q<sup style="font-size: 0.5em;">&#9428;</sup>PyTorch features ...
 -->
 
+**New in v0.3: the consistent Q-exponential process.** The q-exponential distributions are now defined as Gaussian scale mixtures $\mathbf u=\boldsymbol\mu+\mathbf L\mathbf z/\sqrt{\xi}$, $\mathbf z\sim\mathcal N(\mathbf 0,\mathbf I)$, whose mixing law $\xi\sim F_q$ depends only on $q\in(0,2]$ and not on the dimension. Their marginals and conditionals stay in the same family, so QEP is a genuine (Kolmogorov-consistent) stochastic process, and all models, likelihoods, priors and variational objects use it. The QEP of v0.2 (Li et al., 2023) remains available for comparison through the `Legacy`-prefixed classes (e.g. `LegacyMultivariateQExponential`, `LegacyQExponentialLikelihood`, `LegacyCholeskyVariationalDistribution`), defined in the `legacy_*` modules. Version 0.3 is synchronized with GPyTorch 1.15.2.
+
 
 ## Tutorials, Examples, and Documentation
 

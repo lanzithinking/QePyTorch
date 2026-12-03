@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import torch
 from torch.nn import Module as TModule
 from linear_operator import to_linear_operator
@@ -12,12 +14,14 @@ QEP_LAZY_PROPERTIES = ("covariance_matrix",)
 
 
 class QExponentialPrior(Prior, QExponential):
-    """
-    QExponential Prior
+    r"""
+    (Consistent) QExponential Prior
 
-    pdf(x) = q/2 * (2 * pi * sigma^2)^-0.5 * |(x - mu)/sigma|^(q/2-1) * exp(-0.5*|(x - mu)/sigma|^q)
+    pdf(x) = 1 / (2^(1+1/q) * Gamma(1+1/q) * sigma) * exp(-0.5*|(x - mu)/sigma|^q)
 
-    where mu is the mean and sigma^2 is the variance.
+    where mu is the location and sigma is the scale (the univariate consistent q-exponential, i.e. exponential power,
+    distribution :class:`~qpytorch.distributions.QExponential`). The legacy prior is
+    :class:`~qpytorch.priors.LegacyQExponentialPrior`.
     """
 
     def __init__(self, loc, scale, power=torch.tensor(1.0), validate_args=False, transform=None):
@@ -32,11 +36,13 @@ class QExponentialPrior(Prior, QExponential):
 
 
 class MultivariateQExponentialPrior(Prior, MultivariateQExponential):
-    """Multivariate Q-Exponential prior
+    r"""(Consistent) Multivariate Q-Exponential prior
 
-    pdf(x) = q/2 * det(2 * pi * Sigma)^-0.5 * r^((q/2-1)*d/2) * exp(-0.5 * r^(q/2)), r = (x - mu)' Sigma^-1 (x - mu)
+    pdf(x) = det(2 * pi * Sigma)^-0.5 * M_d(r), r = (x - mu)' Sigma^-1 (x - mu), M_d(r) = E[xi^(d/2) exp(-r xi/2)]
 
-    where mu is the mean and Sigma > 0 is the covariance matrix.
+    where mu is the mean, Sigma > 0 is the (scale) covariance matrix and xi ~ F_q is the mixing variable
+    (:class:`~qpytorch.distributions.MultivariateQExponential`). The legacy prior is
+    :class:`~qpytorch.priors.LegacyMultivariateQExponentialPrior`.
     """
 
     def __init__(

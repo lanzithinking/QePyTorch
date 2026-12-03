@@ -9,6 +9,8 @@ import torch
 from linear_operator.operators import DiagLinearOperator, KroneckerProductLinearOperator
 
 from qpytorch.distributions import MultitaskMultivariateQExponential, MultivariateQExponential
+
+from .test_multivariate_qexponential import _log_prob_q1
 from qpytorch.test import BaseTestCase
 from gpytorch.test.utils import least_used_cuda_device
 
@@ -190,8 +192,8 @@ class TestMultiTaskMultivariateQExponential(BaseTestCase, unittest.TestCase):
             diffs = (values - mean).view(-1)
 
             res = MultitaskMultivariateQExponential(mean, DiagLinearOperator(var), power).log_prob(values)
-            actual = -0.5 * (math.log(math.pi * 2) * 12 + var.log().sum() + (diffs / var * diffs).sum()**(power/2.)) + (power/2.-1)*12/2.*(diffs / var * diffs).sum().log() + torch.log(power/2)
-            self.assertLess((res - actual).div(res).abs().item(), 1e-2)
+            actual = _log_prob_q1(diffs, torch.zeros_like(diffs), var).to(dtype)
+            self.assertLess((res - actual).div(res).abs().item(), 1e-4)
 
             mean = torch.randn(3, 4, 3, device=device, dtype=dtype)
             var = torch.randn(3, 12, device=device, dtype=dtype).abs_()
@@ -199,8 +201,8 @@ class TestMultiTaskMultivariateQExponential(BaseTestCase, unittest.TestCase):
             diffs = (values - mean).view(3, -1)
 
             res = MultitaskMultivariateQExponential(mean, DiagLinearOperator(var), power).log_prob(values)
-            actual = -0.5 * (math.log(math.pi * 2) * 12 + var.log().sum(-1) + (diffs / var * diffs).sum(-1)**(power/2.)) + (power/2.-1)*12/2.*(diffs / var * diffs).sum(-1).log() + torch.log(power/2)
-            self.assertLess((res - actual).div(res).abs().norm(), 1e-2)
+            actual = _log_prob_q1(diffs, torch.zeros_like(diffs), var).to(dtype)
+            self.assertLess((res - actual).div(res).abs().norm(), 1e-4)
 
     def test_log_prob_cuda(self):
         if torch.cuda.is_available():

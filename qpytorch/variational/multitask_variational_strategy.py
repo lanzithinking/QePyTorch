@@ -23,7 +23,14 @@ from torch import Tensor
 from ._variational_strategy import _VariationalStrategy
 from .cholesky_variational_distribution import CholeskyVariationalDistribution
 
-from ..distributions import MultivariateNormal, MultivariateQExponential, MultitaskMultivariateNormal, MultitaskMultivariateQExponential
+from ..distributions import (
+    LegacyMultivariateQExponential,
+    MultitaskMultivariateNormal,
+    MultitaskMultivariateQExponential,
+    MultivariateNormal,
+    MultivariateQExponential,
+)
+from ..models.exact_prediction_strategies import _prior_kwargs
 from ..models import ApproximateGP, ApproximateQEP
 from gpytorch.settings import _linalg_dtype_cholesky, trace_mode
 from gpytorch.utils.errors import CachingError
@@ -118,7 +125,7 @@ class MultitaskVariationalStrategy(_VariationalStrategy):
         )
         ones = torch.ones_like(zeros)
         if hasattr(self.model, 'power'):
-            res = MultivariateQExponential(zeros, DiagLinearOperator(ones), power=self.model.power)
+            res = self._qep(zeros, DiagLinearOperator(ones))
         else:
             res = MultivariateNormal(zeros, DiagLinearOperator(ones))
         return res
@@ -278,7 +285,7 @@ class MultitaskVariationalStrategy(_VariationalStrategy):
 
         # Return the distribution
         if hasattr(self.model, 'power'):
-            return MultitaskMultivariateQExponential(predictive_mean, predictive_covar, power=self.model.power, interleaved=_interleaved)
+            return self._qep(predictive_mean, predictive_covar, tilted=True, multitask=True, interleaved=_interleaved)
         else:
             return MultitaskMultivariateNormal(predictive_mean, predictive_covar, interleaved=_interleaved)
 
@@ -296,14 +303,15 @@ class MultitaskVariationalStrategy(_VariationalStrategy):
 
                 # Change the variational parameters to be whitened
                 variational_dist = self.variational_distribution
-                if isinstance(variational_dist, (MultivariateNormal, MultivariateQExponential)):
+                if isinstance(variational_dist, (MultivariateNormal, MultivariateQExponential, LegacyMultivariateQExponential)):
                     mean_diff = (variational_dist.loc - prior_mean).unsqueeze(-1).type(_linalg_dtype_cholesky.value())
                     whitened_mean = L.solve(mean_diff).squeeze(-1).to(variational_dist.loc.dtype)
                     covar_root = variational_dist.lazy_covariance_matrix.root_decomposition().root.to_dense()
                     covar_root = covar_root.type(_linalg_dtype_cholesky.value())
                     whitened_covar = RootLinearOperator(L.solve(covar_root).to(variational_dist.loc.dtype))
-                    whitened_variational_distribution = variational_dist.__class__(whitened_mean, whitened_covar)
-                    if isinstance(variational_dist, MultivariateQExponential): whitened_variational_distribution.power = variational_dist.power
+                    whitened_variational_distribution = variational_dist.__class__(
+                        whitened_mean, whitened_covar, **_prior_kwargs(variational_dist)
+                    )
                     self._variational_distribution.initialize_variational_distribution(
                         whitened_variational_distribution
                     )

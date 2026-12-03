@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 from typing import Union
 
 import torch
@@ -41,7 +43,7 @@ class CholeskyVariationalDistribution(_VariationalDistribution):
         self.register_parameter(name="variational_mean", parameter=torch.nn.Parameter(mean_init))
         self.register_parameter(name="chol_variational_covar", parameter=torch.nn.Parameter(covar_init))
         
-        if 'power' in kwargs: self.power = kwargs.pop('power')
+        self._register_qep(kwargs)
 
     def forward(self) -> Union[MultivariateNormal, MultivariateQExponential]:
         chol_variational_covar = self.chol_variational_covar
@@ -57,7 +59,7 @@ class CholeskyVariationalDistribution(_VariationalDistribution):
         if not hasattr(self, 'power'):
             return MultivariateNormal(self.variational_mean, variational_covar)
         else:
-            return MultivariateQExponential(self.variational_mean, variational_covar, power=self.power)
+            return self._qep(self.variational_mean, variational_covar)
 
     def initialize_variational_distribution(self, prior_dist: Union[MultivariateNormal, MultivariateQExponential]) -> None:
         self.variational_mean.data.copy_(prior_dist.mean)

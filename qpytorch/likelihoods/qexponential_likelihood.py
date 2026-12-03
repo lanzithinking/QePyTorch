@@ -1,25 +1,108 @@
 #!/usr/bin/env python3
+
+r"""
+Likelihoods for the consistent Q-exponential process.
+
+The noise follows the *shared-mixing model* of the consistent Q-EP: the latent function and the noise are
+Gaussian given one mixing variable :math:`\xi\sim F_q`,
+
+.. math::
+    f \mid \xi \sim \mathcal{GP}(\mu, \mathcal C/\xi), \qquad
+    \boldsymbol\epsilon \mid \xi \sim \mathcal N(\mathbf 0, \boldsymbol\Sigma/\xi),
+
+so that :math:`\boldsymbol\epsilon` is marginally a consistent q-exponential vector and the observations
+:math:`\mathbf y=f(\mathbf x)+\boldsymbol\epsilon` follow exactly :math:`\textrm{q-ED}(\boldsymbol\mu,\mathbf C
++\boldsymbol\Sigma)` (with the tilt of the latent function, if any). The likelihoods of the legacy Q-EP
+(Li et al., 2023) are in :mod:`qpytorch.likelihoods.legacy_qexponential_likelihood`.
+"""
+
+from __future__ import annotations
+
 import math
 import warnings
 from copy import deepcopy
 from typing import Any, Optional, Tuple, Union
 
 import torch
-from linear_operator.operators import LinearOperator, MaskedLinearOperator, ZeroLinearOperator, DiagLinearOperator
+from linear_operator.operators import LinearOperator, ZeroLinearOperator
 from torch import Tensor
 from torch.distributions import Distribution
 
 from .. import settings
 from ..constraints import Interval
-from ..distributions import base_distributions, QExponential, MultivariateQExponential
+from ..distributions import MultivariateQExponential, QExponential, QExponentialMixing
+from ..distributions.qexponential_mixing import _as_power, _is_two, log_M
 from ..priors import Prior
+from ..utils.quadrature import GaussHermiteQuadrature1D
 from ..utils.warnings import QEPInputWarning
 from .likelihood import Likelihood
 from .noise_models import FixedNoise, HomoskedasticNoise, Noise
 
 
+def _mixing_kwargs(function_dist: Any, power: Any) -> dict:
+    r"""
+    The mixing law shared by the latent function and the noise: that of `function_dist` if it is a
+    (consistent) :class:`~qpytorch.distributions.MultivariateQExponential`, otherwise the untilted
+    :math:`F_q` with the likelihood's `power`.
+    """
+    if isinstance(function_dist, MultivariateQExponential):
+        return function_dist.mixing_kwargs
+    return {"power": power}
+
+
+def _shared_mixing_log_density(
+    observations: Tensor,
+    mean: Tensor,
+    variance: Tensor,
+    mixing_kwargs: dict,
+    num_shared_dims: int = 0,
+    missing: Optional[Tensor] = None,
+) -> Tensor:
+    r"""
+    Log density of coordinates that are independent :math:`\mathcal N(m_i, v_i/\xi)` given a mixing variable
+    :math:`\xi\sim F_q^{(\nu,\rho)}`. The trailing `num_shared_dims` dimensions share one mixing variable (and are
+    summed out); every other coordinate has its own. For a block of :math:`d` coordinates with
+    :math:`r=\sum_i (y_i-m_i)^2/v_i` the log density is
+
+    .. math::
+        -\frac12\sum_i\log(2\pi v_i)+\log M_{\nu+d}(\rho+r)-\log M_\nu(\rho).
+
+    Missing coordinates (`missing`, same shape as `observations`) are left out of the blocks.
+    """
+    variance = variance.clamp_min(1e-8)
+    z2 = (observations - mean).square() / variance
+    log_terms = variance.log() + math.log(2 * math.pi)
+    count = torch.ones_like(z2)
+    if missing is not None:
+        z2, log_terms, count = (x.masked_fill(missing, 0.0) for x in (z2, log_terms, count))
+    if num_shared_dims > 0:
+        dims = list(range(-1, -num_shared_dims - 1, -1))
+        z2, log_terms, count = z2.sum(dims), log_terms.sum(dims), count.sum(dims)
+    res = -0.5 * log_terms
+    power = _as_power(mixing_kwargs["power"])
+    if _is_two(power):
+        return res - 0.5 * z2
+    nu = torch.as_tensor(mixing_kwargs.get("nu", 0.0), dtype=res.dtype, device=res.device)
+    rho = torch.as_tensor(mixing_kwargs.get("rho", 0.0), dtype=res.dtype, device=res.device)
+    if nu.dim() > 0:  # batch-shaped tilt: add the data dimension
+        nu, rho = nu.unsqueeze(-1), rho.unsqueeze(-1)
+    log_ratio = log_M(power, nu + count, rho + z2) - log_M(power, nu, rho)
+    return res + log_ratio.to(res.dtype)
+
+
 class _QExponentialLikelihoodBase(Likelihood):
-    """Base class for QExponential Likelihoods, supporting general heteroskedastic noise models."""
+    r"""
+    Base class for Q-Exponential likelihoods of the consistent Q-EP, supporting general heteroskedastic noise
+    models. The noise shares the mixing variable :math:`\xi` of the latent function (shared-mixing model), so
+    that the marginal :math:`p(\mathbf y)` is exactly a consistent q-exponential distribution.
+
+    :param noise_covar: The noise model.
+    :param kwargs: `power` (default: 2.0) is the power :math:`q\in(0,2]` of the mixing law used when the input
+        carries no mixing law of its own (e.g. in :meth:`forward`); a
+        :class:`~qpytorch.distributions.MultivariateQExponential` input brings its own mixing law (power and tilt),
+        which the noise shares. `miu` (default: False) is kept for backward compatibility: the consistent
+        multitask likelihoods always share the mixing variable across tasks, so it has no effect.
+    """
 
     has_analytic_marginal = True
 
@@ -34,122 +117,145 @@ class _QExponentialLikelihoodBase(Likelihood):
             )
 
         self.noise_covar = noise_covar
-        self.power = kwargs.pop('power', torch.tensor(2.0))
-        self.miu = kwargs.pop('miu', False) # marginally identical but uncorrelated
+        self.power = kwargs.pop("power", torch.tensor(2.0))
+        self.miu = kwargs.pop("miu", False)  # marginally identical but uncorrelated
 
-    def _shaped_noise_covar(self, base_shape: torch.Size, *params: Any, **kwargs: Any) -> Union[Tensor, LinearOperator]:
+    def _shaped_noise_covar(self, base_shape: torch.Size, *params: Any, **kwargs: Any) -> Tensor | LinearOperator:
         return self.noise_covar(*params, shape=base_shape, **kwargs)
 
-    def expected_log_prob(self, target: Tensor, input: MultivariateQExponential, *params: Any, **kwargs: Any) -> Tensor:
+    def _input_mixing(self, input: Any) -> QExponentialMixing:
+        if isinstance(input, MultivariateQExponential):
+            return input.mixing
+        return QExponentialMixing(self.power)
 
+    def expected_log_prob(self, target: Tensor, input: MultivariateQExponential, *params: Any, **kwargs: Any) -> Tensor:
+        r"""
+        The expected log-likelihood under the augmented variational family
+        :math:`q(\mathbf f,\xi)=q(\xi)\,\mathcal N(\mathbf m,\mathbf S/\xi)` of the input (shared-mixing model):
+
+        .. math::
+            \sum_i \mathbb E_q\big[\log\mathcal N(y_i; f_i, \sigma_i^2/\xi)\big]
+            = \sum_i -\frac12\log(2\pi\sigma_i^2) + \frac12\mathbb E_q[\log\xi]
+            - \frac{\mathbb E_q[\xi](y_i-m_i)^2 + S_{ii}}{2\sigma_i^2}.
+
+        This is exact (no Jensen step). It needs :math:`\mathbb E_q[\xi]<\infty`, which holds for every tilted
+        mixing law (:math:`\rho>0`) and for the untilted :math:`F_q` with :math:`q>1`.
+
+        If the input carries no mixing variable (e.g. a :class:`~gpytorch.distributions.MultivariateNormal`), the
+        noise terms are independent univariate q-exponential variables (:meth:`forward`) and the expectation is
+        computed by Gauss-Hermite quadrature (Monte Carlo for multitask inputs).
+        """
+        if not isinstance(input, MultivariateQExponential) and not _is_two(_as_power(self.power)):
+            if len(input.event_shape) == 1 and settings.observation_nan_policy.value() == "ignore":
+                quadrature = getattr(self, "quadrature", None) or GaussHermiteQuadrature1D()
+                res = quadrature(lambda f: self.forward(f, *params, **kwargs).log_prob(target), input)
+            else:
+                res = Likelihood.expected_log_prob(self, target, input, *params, **kwargs)
+                if len(input.event_shape) > 1 and res.dim() >= len(input.event_shape):
+                    res = res.sum(list(range(-1, -len(input.event_shape), -1)))
+            if "reduction" in kwargs:
+                res = getattr(res, kwargs.pop("reduction"))()
+            return res
         noise = self._shaped_noise_covar(input.mean.shape, *params, **kwargs).diagonal(dim1=-1, dim2=-2)
         # Potentially reshape the noise to deal with the multitask case
         noise = noise.view(*noise.shape[:-1], *input.event_shape)
+        mean, variance = input.mean, input.variance
+        num_event_dim = len(input.event_shape)
 
         # Handle NaN values if enabled
         nan_policy = settings.observation_nan_policy.value()
         if nan_policy == "mask":
             observed = settings.observation_nan_policy._get_observed(target, input.event_shape)
-            input = MultivariateQExponential(
-                mean=input.mean[..., observed],
-                covariance_matrix=MaskedLinearOperator(
-                    input.lazy_covariance_matrix, observed.reshape(-1), observed.reshape(-1)
-                ),
-                power=input.power
-            )
+            mean, variance = mean[..., observed], variance[..., observed]
             noise = noise[..., observed]
             target = target[..., observed]
+            num_event_dim = 1
         elif nan_policy == "fill":
             missing = torch.isnan(target)
             target = settings.observation_nan_policy._fill_tensor(target)
 
-        mean, variance, power = input.mean, input.variance, self.power
-        trace_plus_inv_quad_form = ((target - mean).square() + variance) / noise # <r>
-        res = noise.log() + math.log(2 * math.pi) #+ trace_plus_inv_quad_form**(power/2.)
-        # res = res.mul(-0.5)
-        # if power!=2: res += 0.5 * (power/2.-1) * trace_plus_inv_quad_form.log() + torch.log(power/2.) # exact value is intractable; only lower bound is provided.
+        mixing = self._input_mixing(input)
+        e_xi, e_log_xi = mixing.mean, mixing.mean_log
+        if not torch.isfinite(e_xi).all():
+            warnings.warn(
+                "E[xi] is infinite for the untilted mixing law with power <= 1, so the expected log-likelihood is "
+                "-inf. Use a variational distribution with a tilted mixing law (rho > 0).",
+                QEPInputWarning,
+            )
+        trailing = (1,) * num_event_dim
+        e_xi = e_xi.to(mean.dtype).reshape(*e_xi.shape, *trailing)
+        e_log_xi = e_log_xi.to(mean.dtype).reshape(*e_log_xi.shape, *trailing)
+
+        res = noise.log() + math.log(2 * math.pi) - e_log_xi + (e_xi * (target - mean).square() + variance) / noise
+        res = res.mul(-0.5)
 
         if nan_policy == "fill":
-            # res = res * ~missing
-            trace_plus_inv_quad_form = trace_plus_inv_quad_form * ~missing
+            res = res * ~missing
 
         # Do appropriate summation for multitask QExponential likelihoods
-        num_event_dim = len(input.event_shape)
-        if num_event_dim > 1 and self.miu:
-            res = res.sum(list(range(-1, -num_event_dim, -1)))
-            trace_plus_inv_quad_form = trace_plus_inv_quad_form.sum(list(range(-1, -num_event_dim, -1)))
-        
-        res = res + trace_plus_inv_quad_form**(power/2.)
-        res = res.mul(-0.5)
-        if power!=2: res += 0.5 * (power/2.-1) * trace_plus_inv_quad_form.log() * (torch.tensor(input.event_shape[-1:-num_event_dim:-1]).prod() if self.miu else 1.0) + torch.log(power/2.) # exact value is intractable; only lower bound is provided.
-
-        if num_event_dim > 1 and not self.miu:
+        if num_event_dim > 1:
             res = res.sum(list(range(-1, -num_event_dim, -1)))
 
-        if 'reduction' in kwargs:
-            res = eval('res.'+kwargs.pop('reduction'))
+        if "reduction" in kwargs:
+            res = getattr(res, kwargs.pop("reduction"))()
 
         return res
 
     def forward(self, function_samples: Tensor, *params: Any, **kwargs: Any) -> QExponential:
+        r"""
+        The law of each observation given the latent function, :math:`y_i\mid f_i\sim\textrm{q-ED}(f_i,\sigma_i^2)`
+        (each noise term is marginally a univariate consistent q-exponential variable with the likelihood's power).
+        """
         noise = self._shaped_noise_covar(function_samples.shape, *params, **kwargs).diagonal(dim1=-1, dim2=-2)
         return QExponential(function_samples, noise.sqrt(), self.power)
 
     def log_marginal(
         self, observations: Tensor, function_dist: MultivariateQExponential, *params: Any, **kwargs: Any
     ) -> Tensor:
+        r"""
+        The log marginal density :math:`\log p(y_i)` of each observation (of each row of tasks in the multitask
+        case, which share the mixing variable), ignoring the correlations between observations. Under the
+        shared-mixing model the marginal of each observation is a (tilted) univariate consistent q-exponential
+        distribution.
+        """
         marginal = self.marginal(function_dist, *params, **kwargs)
+        mean, variance = marginal.mean, marginal.variance
+        num_event_dim = len(marginal.event_shape)
+        missing = None
 
         # Handle NaN values if enabled
         nan_policy = settings.observation_nan_policy.value()
         if nan_policy == "mask":
             observed = settings.observation_nan_policy._get_observed(observations, marginal.event_shape)
-            marginal = MultivariateQExponential(
-                mean=marginal.mean[..., observed],
-                covariance_matrix=MaskedLinearOperator(
-                    marginal.lazy_covariance_matrix, observed.reshape(-1), observed.reshape(-1)
-                ),
-                power=marginal.power
-            )
+            mean, variance = mean[..., observed], variance[..., observed]
             observations = observations[..., observed]
+            num_event_dim = 1
         elif nan_policy == "fill":
             missing = torch.isnan(observations)
             observations = settings.observation_nan_policy._fill_tensor(observations)
 
-        if self.miu:
-            if type(marginal) is MultivariateQExponential:
-                marginal = marginal.to_data_uncorrelated_dist()
-            else:
-                marginal.lazy_covariance_matrix = DiagLinearOperator(marginal.lazy_covariance_matrix.diagonal(dim1=-1, dim2=-2))
-            res = marginal.log_prob(observations)/marginal.event_shape[0]
-        else:
-            # We're making everything conditionally independent
-            indep_dist = QExponential(marginal.mean, marginal.variance.clamp_min(1e-8).sqrt(), marginal.power)
-            res = indep_dist.log_prob(observations)
-
-        if nan_policy == "fill":
-            res = res * ~missing
-
-        # Do appropriate summation for multitask QExponential likelihoods
-        num_event_dim = len(marginal.event_shape)
-        if num_event_dim > 1 and not self.miu:
-            res = res.sum(list(range(-1, -num_event_dim, -1)))
-        return res
+        return _shared_mixing_log_density(
+            observations, mean, variance, _mixing_kwargs(marginal, self.power), num_event_dim - 1, missing
+        )
 
     def marginal(self, function_dist: MultivariateQExponential, *params: Any, **kwargs: Any) -> MultivariateQExponential:
         mean, covar = function_dist.mean, function_dist.lazy_covariance_matrix
         noise_covar = self._shaped_noise_covar(mean.shape, *params, **kwargs)
         full_covar = covar + noise_covar
-        return function_dist.__class__(mean, full_covar, self.power)
+        dist_class = (
+            function_dist.__class__ if isinstance(function_dist, MultivariateQExponential) else MultivariateQExponential
+        )
+        return dist_class(mean, full_covar, **_mixing_kwargs(function_dist, self.power))
 
 
 class QExponentialLikelihood(_QExponentialLikelihoodBase):
     r"""
-    The standard likelihood for regression.
-    Assumes a standard homoskedastic noise model:
+    The standard likelihood for regression with the consistent Q-EP.
+    Assumes a standard homoskedastic noise model that shares the mixing variable :math:`\xi` of the latent function:
 
     .. math::
-        p(y \mid f) = f + \epsilon, \quad \epsilon \sim \textrm{q-ED} (0, \sigma^2)
+        y = f + \epsilon, \quad \epsilon \mid \xi \sim \mathcal N (0, \sigma^2/\xi), \quad
+        \text{so that marginally } \epsilon \sim \textrm{q-ED} (0, \sigma^2),
 
     where :math:`\sigma^2` is a noise parameter.
 
@@ -157,7 +263,10 @@ class QExponentialLikelihood(_QExponentialLikelihoodBase):
         This likelihood can be used for exact or approximate inference.
 
     .. note::
-        QExponentialLikelihood has an analytic marginal distribution.
+        QExponentialLikelihood has an analytic marginal distribution: if :math:`\mathbf f\sim\textrm{q-ED}
+        (\boldsymbol\mu,\mathbf C;\nu,\rho)` then :math:`\mathbf y\sim\textrm{q-ED}(\boldsymbol\mu,\mathbf C+\sigma^2
+        \mathbf I;\nu,\rho)` exactly. The legacy version is
+        :class:`~qpytorch.likelihoods.LegacyQExponentialLikelihood`.
 
     :param noise_prior: Prior for noise parameter :math:`\sigma^2`.
     :param noise_constraint: Constraint for noise parameter :math:`\sigma^2`.
@@ -169,8 +278,8 @@ class QExponentialLikelihood(_QExponentialLikelihoodBase):
 
     def __init__(
         self,
-        noise_prior: Optional[Prior] = None,
-        noise_constraint: Optional[Interval] = None,
+        noise_prior: Prior | None = None,
+        noise_constraint: Interval | None = None,
         batch_shape: torch.Size = torch.Size(),
         **kwargs: Any,
     ) -> None:
@@ -240,7 +349,7 @@ class QExponentialLikelihoodWithMissingObs(QExponentialLikelihood):
         )
         super().__init__(**kwargs)
 
-    def _get_masked_obs(self, x: Tensor) -> Tuple[Tensor, Tensor]:
+    def _get_masked_obs(self, x: Tensor) -> tuple[Tensor, Tensor]:
         missing_idx = x.isnan()
         x_masked = x.masked_fill(missing_idx, self.MISSING_VALUE_FILL)
         return missing_idx, x_masked
@@ -303,13 +412,13 @@ class FixedNoiseQExponentialLikelihood(_QExponentialLikelihoodBase):
     def __init__(
         self,
         noise: Tensor,
-        learn_additional_noise: Optional[bool] = False,
-        batch_shape: Optional[torch.Size] = torch.Size(),
+        learn_additional_noise: bool | None = False,
+        batch_shape: torch.Size | None = torch.Size(),
         **kwargs: Any,
     ) -> None:
         super().__init__(noise_covar=FixedNoise(noise=noise), **kwargs)
 
-        self.second_noise_covar: Optional[HomoskedasticNoise] = None
+        self.second_noise_covar: HomoskedasticNoise | None = None
         if learn_additional_noise:
             noise_prior = kwargs.get("noise_prior", None)
             noise_constraint = kwargs.get("noise_constraint", None)
@@ -326,7 +435,7 @@ class FixedNoiseQExponentialLikelihood(_QExponentialLikelihoodBase):
         self.noise_covar.initialize(noise=value)
 
     @property
-    def second_noise(self) -> Union[float, Tensor]:
+    def second_noise(self) -> float | Tensor:
         if self.second_noise_covar is None:
             return 0.0
         else:
@@ -356,7 +465,7 @@ class FixedNoiseQExponentialLikelihood(_QExponentialLikelihoodBase):
         fantasy_liklihood.noise_covar = FixedNoise(noise=torch.cat([old_noise, new_noise], -1))
         return fantasy_liklihood
 
-    def _shaped_noise_covar(self, base_shape: torch.Size, *params: Any, **kwargs: Any) -> Union[Tensor, LinearOperator]:
+    def _shaped_noise_covar(self, base_shape: torch.Size, *params: Any, **kwargs: Any) -> Tensor | LinearOperator:
         if len(params) > 0:
             # we can infer the shape from the params
             shape = None
@@ -438,7 +547,7 @@ class QExponentialDirichletClassificationLikelihood(FixedNoiseQExponentialLikeli
         self,
         targets: Tensor,
         alpha_epsilon: float = 0.01,
-        learn_additional_noise: Optional[bool] = False,
+        learn_additional_noise: bool | None = False,
         batch_shape: torch.Size = torch.Size(),
         dtype: torch.dtype = torch.float,
         **kwargs: Any,
@@ -457,7 +566,7 @@ class QExponentialDirichletClassificationLikelihood(FixedNoiseQExponentialLikeli
         self.targets: Tensor = targets
         self.alpha_epsilon: float = alpha_epsilon
 
-    def get_fantasy_likelihood(self, **kwargs: Any) -> "DirichletClassificationLikelihood":
+    def get_fantasy_likelihood(self, **kwargs: Any) -> QExponentialDirichletClassificationLikelihood:
         # we assume that the number of classes does not change.
 
         if "targets" not in kwargs:

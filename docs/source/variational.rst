@@ -219,3 +219,38 @@ speed and stability.
 
 .. autoclass:: TrilNaturalVariationalDistribution
    :members:
+
+
+Legacy Q-Exponential Variational Distributions
+-----------------------------------------------
+
+Variational distributions of the legacy Q-EP of QPyTorch v0.2 (Li et al., 2023), kept for comparison.
+
+:hlmod:`LegacyCholeskyVariationalDistribution`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LegacyCholeskyVariationalDistribution
+   :members:
+
+
+:hlmod:`LegacyMeanFieldVariationalDistribution`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LegacyMeanFieldVariationalDistribution
+   :members:
+
+
+:hlmod:`LegacyNaturalVariationalDistribution`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LegacyNaturalVariationalDistribution
+   :members:
+
+
+:hlmod:`LegacyTrilNaturalVariationalDistribution`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LegacyTrilNaturalVariationalDistribution
+   :members:
+
+

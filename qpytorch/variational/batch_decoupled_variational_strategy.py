@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
 from typing import Optional, Tuple, Union
 
 import torch
@@ -12,6 +13,7 @@ from ..models import ApproximateGP, ApproximateQEP
 from gpytorch.utils.errors import CachingError
 from gpytorch.utils.memoize import pop_from_cache_ignore_args
 from ._variational_distribution import _VariationalDistribution
+from ._variational_strategy import _count_shared_mixing_once
 from .delta_variational_distribution import DeltaVariationalDistribution
 from .variational_strategy import VariationalStrategy
 
@@ -142,8 +144,8 @@ class BatchDecoupledVariationalStrategy(VariationalStrategy):
         inducing_points: Tensor,
         variational_distribution: _VariationalDistribution,
         learn_inducing_locations: bool = True,
-        mean_var_batch_dim: Optional[int] = None,
-        jitter_val: Optional[float] = None,
+        mean_var_batch_dim: int | None = None,
+        jitter_val: float | None = None,
     ):
         if isinstance(variational_distribution, DeltaVariationalDistribution):
             raise NotImplementedError(
@@ -168,7 +170,7 @@ class BatchDecoupledVariationalStrategy(VariationalStrategy):
             model, inducing_points, variational_distribution, learn_inducing_locations, jitter_val=jitter_val
         )
 
-    def _expand_inputs(self, x: Tensor, inducing_points: Tensor) -> Tuple[Tensor, Tensor]:
+    def _expand_inputs(self, x: Tensor, inducing_points: Tensor) -> tuple[Tensor, Tensor]:
         # If we haven't explicitly marked a dimension as batch, add the corresponding batch dimension to the input
         if self.mean_var_batch_dim is None:
             x = x.unsqueeze(-3)
@@ -181,7 +183,8 @@ class BatchDecoupledVariationalStrategy(VariationalStrategy):
         x: Tensor,
         inducing_points: Tensor,
         inducing_values: Tensor,
-        variational_inducing_covar: Optional[LinearOperator] = None,
+        variational_inducing_covar: LinearOperator | None = None,
+        diag: bool = True,
         **kwargs,
     ) -> Union[MultivariateNormal, MultivariateQExponential]:
         # We'll compute the covariance, and cross-covariance terms for both the
@@ -236,7 +239,7 @@ class BatchDecoupledVariationalStrategy(VariationalStrategy):
         )
 
         if hasattr(self.model, 'power'):
-            return MultivariateQExponential(predictive_mean, predictive_covar, power=self.model.power)
+            return self._qep(predictive_mean, predictive_covar, tilted=True)
         else:
             return MultivariateNormal(predictive_mean, predictive_covar)
 
@@ -246,11 +249,12 @@ class BatchDecoupledVariationalStrategy(VariationalStrategy):
 
         mean_dist = Delta(variational_dist.mean)
         if hasattr(self.model, 'power'):
-            covar_dist = MultivariateQExponential(
-                torch.zeros_like(variational_dist.mean), variational_dist.lazy_covariance_matrix, power=self.model.power
+            covar_dist = self._qep(
+                torch.zeros_like(variational_dist.mean), variational_dist.lazy_covariance_matrix, tilted=True
             )
         else:
             covar_dist = MultivariateNormal(
                 torch.zeros_like(variational_dist.mean), variational_dist.lazy_covariance_matrix
             )
-        return kl_divergence(mean_dist, prior_dist) + kl_divergence(covar_dist, prior_dist)
+        covar_kl = _count_shared_mixing_once(kl_divergence(covar_dist, prior_dist), covar_dist, prior_dist)
+        return kl_divergence(mean_dist, prior_dist) + covar_kl

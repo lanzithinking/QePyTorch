@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
-from typing import Any, Optional
+from __future__ import annotations
+
+from typing import Any
 
 import torch
 
@@ -8,8 +10,7 @@ from linear_operator.operators import DiagLinearOperator, LinearOperator
 
 from ..constraints import Interval
 
-from ..distributions import QExponential, MultivariateQExponential
-from ..likelihoods import _QExponentialLikelihoodBase
+from .qexponential_likelihood import _QExponentialLikelihoodBase
 from ..priors import Prior
 from .noise_models import MultitaskHomoskedasticNoise
 
@@ -36,7 +37,9 @@ def _check_task_indices(task_idcs: torch.Tensor, base_shape: torch.Size) -> None
 class HadamardQExponentialLikelihood(_QExponentialLikelihoodBase):
     r"""
     Likelihood for input-wise homoskedastic and task-wise heteroskedastic noise,
-    i.e. we learn a different (constant) noise level for each fidelity.
+    i.e. we learn a different (constant) noise level for each fidelity. The noise shares the mixing variable of
+    the consistent Q-EP (see :class:`~qpytorch.likelihoods.QExponentialLikelihood`); the legacy version is
+    :class:`~qpytorch.likelihoods.LegacyHadamardQExponentialLikelihood`.
 
     Args:
         num_of_tasks: Number of tasks in the multi-output GP.
@@ -51,10 +54,10 @@ class HadamardQExponentialLikelihood(_QExponentialLikelihoodBase):
     def __init__(
         self,
         num_tasks: int,
-        noise_prior: Optional[Prior] = None,
-        noise_constraint: Optional[Interval] = None,
+        noise_prior: Prior | None = None,
+        noise_constraint: Interval | None = None,
         batch_shape: torch.Size = torch.Size(),
-        task_feature_index: Optional[int] = None,
+        task_feature_index: int | None = None,
         **kwargs,
     ):
         noise_covar = MultitaskHomoskedasticNoise(
@@ -107,18 +110,3 @@ class HadamardQExponentialLikelihood(_QExponentialLikelihoodBase):
         diag = torch.eq(all_tasks, task_idcs.mT)  # (num_tasks, num_data)
         mask = DiagLinearOperator(diag)  # (num_tasks, num_data, num_data)
         return (noise_base_covar_matrix @ mask).sum(dim=-3)
-
-    def forward(
-        self,
-        function_samples: torch.Tensor,
-        *params: Any,
-        **kwargs: Any,
-    ) -> QExponential:
-        noise = self._shaped_noise_covar(function_samples.shape, *params, **kwargs).diagonal(dim1=-1, dim2=-2)
-        return QExponential(function_samples, noise.sqrt(), power=self.power)
-
-    def marginal(self, function_dist: MultivariateQExponential, *params: Any, **kwargs: Any) -> MultivariateQExponential:
-        mean, covar = function_dist.mean, function_dist.lazy_covariance_matrix
-        noise_covar = self._shaped_noise_covar(mean.shape, *params, **kwargs)
-        full_covar = covar + noise_covar
-        return function_dist.__class__(mean, full_covar, power=function_dist.power)

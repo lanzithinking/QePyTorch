@@ -6,7 +6,7 @@ from torch.func import vmap, jacrev
 from linear_operator.operators import IdentityLinearOperator, DiagLinearOperator
 
 from .approximate_qep import ApproximateQEP
-from ..distributions import MultivariateQExponential
+from ..distributions import LegacyMultivariateQExponential, MultivariateQExponential
 
 class PDESolver(ApproximateQEP):
     """
@@ -53,14 +53,14 @@ class PDESolver(ApproximateQEP):
         return fun, jac
     
     def propagate(self, dist, u0=None, eps=1e-6, diag=True, **kwargs) -> MultivariateQExponential:
-        """
+        r"""
         Propagate approximating (variational) distribution :math:`\tilde{u} \sim \textrm{q-ED}(\mu, \Sigma)` through linearization:
         
         .. math::
         
-            P(\\tilde{u}) \\sim \\textrm{q-ED}(\\mu_*, \\Sigma_*), \\
+            P(\tilde{u}) \sim \textrm{q-ED}(\mu_*, \Sigma_*), \
             
-            \\mu_* = P(\\tilde{u}_0) + \\nabla P(\\tilde{u}_0)(\\mu-\\tilde{u}_0), \\quad \\Sigma_* = P(\\tilde{u}_0) \\Sigma P(\\tilde{u}_0)^{\\mathsf T} + \\delta I.
+            \mu_* = P(\tilde{u}_0) + \nabla P(\tilde{u}_0)(\mu-\tilde{u}_0), \quad \Sigma_* = P(\tilde{u}_0) \Sigma P(\tilde{u}_0)^{\mathsf T} + \delta I.
         
         :param dist: approximating (variational) distribution, usually :class:`~qpytorch.distributions.MultitaskMultivariateQExponential`.
         :param u0: reference of linearization.
@@ -81,4 +81,8 @@ class PDESolver(ApproximateQEP):
         else:
             var_ = (jac.matmul(covar)*jac).sum(-1) + eps
             covar_ = DiagLinearOperator(var_)
-        return MultivariateQExponential(mu_, covar_, power=dist.power)
+        if isinstance(dist, LegacyMultivariateQExponential):
+            return LegacyMultivariateQExponential(mu_, covar_, power=dist.power)
+        # a (linearized) linear map of a consistent q-ED is a consistent q-ED with the same mixing law
+        mixing_kwargs = dist.mixing_kwargs if isinstance(dist, MultivariateQExponential) else {"power": dist.power}
+        return MultivariateQExponential(mu_, covar_, **mixing_kwargs)

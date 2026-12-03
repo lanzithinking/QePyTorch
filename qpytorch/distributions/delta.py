@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
+import math
+
 import numbers
 
 import torch
@@ -8,6 +12,7 @@ from torch.distributions.kl import register_kl
 
 from gpytorch.distributions.distribution import Distribution
 from gpytorch.distributions.multivariate_normal import MultivariateNormal
+from .legacy_multivariate_qexponential import LegacyMultivariateQExponential
 from .multivariate_qexponential import MultivariateQExponential
 
 try:
@@ -35,14 +40,14 @@ except ImportError:
 
         def __init__(self, v, log_density=0.0, event_dim=0, validate_args=None):
             if event_dim > v.dim():
-                raise ValueError("Expected event_dim <= v.dim(), actual {} vs {}".format(event_dim, v.dim()))
+                raise ValueError(f"Expected event_dim <= v.dim(), actual {event_dim} vs {v.dim()}")
             batch_dim = v.dim() - event_dim
             batch_shape = v.shape[:batch_dim]
             event_shape = v.shape[batch_dim:]
             if isinstance(log_density, numbers.Number):
                 log_density = torch.full(batch_shape, log_density, dtype=v.dtype, device=v.device)
             elif validate_args and log_density.shape != batch_shape:
-                raise ValueError("Expected log_density.shape = {}, actual {}".format(log_density.shape, batch_shape))
+                raise ValueError(f"Expected log_density.shape = {log_density.shape}, actual {batch_shape}")
             self.v = v
             self.log_density = log_density
             super().__init__(batch_shape, event_shape, validate_args=validate_args)
@@ -83,4 +88,24 @@ def kl_mvn_mvn(p_dist, q_dist):
 
 @register_kl(Delta, MultivariateQExponential)
 def kl_qep_qep(p_dist, q_dist):
+    r"""
+    MAP objective :math:`-\log q(\mathbf m)` for a point mass at :math:`\mathbf m`. If the point mass carries a
+    mixing law :math:`q(\xi)` (its `mixing` attribute; see :class:`~qpytorch.variational.DeltaVariationalDistribution`),
+    the augmented objective :math:`-\mathbb E_{q(\xi)}\log\mathcal N(\mathbf m;\boldsymbol\mu,\mathbf C/\xi)
+    +\mathrm{KL}(q(\xi)\Vert p(\xi))` is returned instead (the entropy of the point mass is dropped).
+    """
+    mixing = getattr(p_dist, "mixing", None)
+    if mixing is None or q_dist.is_gaussian:
+        return -q_dist.log_prob(p_dist.mean)
+    diff = p_dist.mean - q_dist.loc
+    inv_quad, logdet = q_dist._inv_quad_logdet(diff)
+    d = q_dist.event_shape.numel()
+    e_xi = mixing.mean.to(inv_quad.dtype)
+    e_log_xi = mixing.mean_log.to(inv_quad.dtype)
+    res = 0.5 * (d * math.log(2 * math.pi) + logdet - d * e_log_xi + e_xi * inv_quad)
+    return res + torch.distributions.kl.kl_divergence(mixing, q_dist.mixing).to(res.dtype)
+
+
+@register_kl(Delta, LegacyMultivariateQExponential)
+def kl_delta_legacy_qep(p_dist, q_dist):
     return -q_dist.log_prob(p_dist.mean)

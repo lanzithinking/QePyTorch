@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
 from typing import Optional, Union
 
 import torch
@@ -7,6 +8,7 @@ from linear_operator.operators import LinearOperator
 from torch import Tensor
 
 from ..distributions import MultivariateNormal, MultivariateQExponential
+from ..models.exact_prediction_strategies import _prior_kwargs
 from gpytorch.utils.memoize import add_to_cache, cached
 from ._variational_distribution import _VariationalDistribution
 from ._variational_strategy import _VariationalStrategy
@@ -57,7 +59,7 @@ class OrthogonallyDecoupledVariationalStrategy(_VariationalStrategy):
         covar_variational_strategy: _VariationalStrategy,
         inducing_points: Tensor,
         variational_distribution: _VariationalDistribution,
-        jitter_val: Optional[float] = None,
+        jitter_val: float | None = None,
     ):
         if not isinstance(variational_distribution, DeltaVariationalDistribution):
             raise NotImplementedError(
@@ -72,15 +74,14 @@ class OrthogonallyDecoupledVariationalStrategy(_VariationalStrategy):
             jitter_val=jitter_val,
         )
         self.base_variational_strategy = covar_variational_strategy
+        # consistent Q-EP: the mean and the covariance parts share the mixing law q(xi) of the covariance strategy
+        variational_distribution._unregister_tilt()
 
     @property
     @cached(name="prior_distribution_memo")
     def prior_distribution(self) -> Union[MultivariateNormal, MultivariateQExponential]:
         out = self.model(self.inducing_points)
-        if isinstance(out, MultivariateNormal):
-            res = MultivariateNormal(out.mean, out.lazy_covariance_matrix.add_jitter(self.jitter_val))
-        elif isinstance(out, MultivariateQExponential):
-            res = MultivariateQExponential(out.mean, out.lazy_covariance_matrix.add_jitter(self.jitter_val), power=out.power)
+        res = out.__class__(out.mean, out.lazy_covariance_matrix.add_jitter(self.jitter_val), **_prior_kwargs(out))
         return res
 
     def forward(
@@ -88,7 +89,8 @@ class OrthogonallyDecoupledVariationalStrategy(_VariationalStrategy):
         x: Tensor,
         inducing_points: Tensor,
         inducing_values: Tensor,
-        variational_inducing_covar: Optional[LinearOperator] = None,
+        variational_inducing_covar: LinearOperator | None = None,
+        diag: bool = True,
         **kwargs,
     ) -> Union[MultivariateNormal, MultivariateQExponential]:
         if variational_inducing_covar is not None:
@@ -97,17 +99,16 @@ class OrthogonallyDecoupledVariationalStrategy(_VariationalStrategy):
             )
 
         num_data = x.size(-2)
-        full_output = self.model(torch.cat([x, inducing_points], dim=-2), **kwargs)
+
+        # `self.model` is a variational strategy. Need to force it to compute full covariance in train mode.
+        full_output = self.model(torch.cat([x, inducing_points], dim=-2), diag=False, **kwargs)
         full_mean = full_output.mean
         full_covar = full_output.lazy_covariance_matrix
 
         if self.training:
             induc_mean = full_mean[..., num_data:]
             induc_induc_covar = full_covar[..., num_data:, num_data:]
-            if isinstance(full_output, MultivariateNormal):
-                prior_dist = MultivariateNormal(induc_mean, induc_induc_covar)
-            if isinstance(full_output, MultivariateQExponential):
-                prior_dist = MultivariateQExponential(induc_mean, induc_induc_covar, power=full_output.power)
+            prior_dist = full_output.__class__(induc_mean, induc_induc_covar, **_prior_kwargs(full_output))
             add_to_cache(self, "prior_distribution_memo", prior_dist)
 
         test_mean = full_mean[..., :num_data]
@@ -116,13 +117,16 @@ class OrthogonallyDecoupledVariationalStrategy(_VariationalStrategy):
         predictive_covar = full_covar[..., :num_data, :num_data]
 
         # Return the distribution
-        if isinstance(full_output, MultivariateNormal):
-            return MultivariateNormal(predictive_mean, predictive_covar)
-        elif isinstance(full_output, MultivariateQExponential):
-            return MultivariateQExponential(predictive_mean, predictive_covar, power=full_output.power)
+        # the output keeps the (variational) mixing law of the covariance strategy
+        return full_output.__class__(predictive_mean, predictive_covar, **_prior_kwargs(full_output))
 
     def kl_divergence(self) -> Tensor:
         mean = self.variational_distribution.mean
         induc_induc_covar = self.prior_distribution.lazy_covariance_matrix
-        kl = self.model.kl_divergence() + ((induc_induc_covar @ mean.unsqueeze(-1)).squeeze(-1) * mean).sum(-1).mul(0.5)
+        mean_term = ((induc_induc_covar @ mean.unsqueeze(-1)).squeeze(-1) * mean).sum(-1).mul(0.5)
+        prior_dist = self.prior_distribution
+        if isinstance(prior_dist, MultivariateQExponential) and not prior_dist.is_gaussian:
+            # consistent Q-EP: the mean term of the augmented KL is weighted by E_q[xi]
+            mean_term = mean_term * prior_dist.mixing.mean.to(mean_term.dtype)
+        kl = self.model.kl_divergence() + mean_term
         return kl

@@ -1,15 +1,63 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import warnings
 
 import torch
 from linear_operator.operators import BlockDiagLinearOperator
 
 from ... import settings
-from ...distributions import QExponential, MultitaskMultivariateQExponential
+from ...distributions import (
+    LegacyMultitaskMultivariateQExponential,
+    LegacyMultivariateQExponential,
+    LegacyQExponential,
+    MultitaskMultivariateNormal,
+    MultitaskMultivariateQExponential,
+    MultivariateQExponential,
+)
+from ...distributions.multitask_multivariate_qexponential import _tilt_without_dim
 from ...likelihoods import Likelihood
 from ..approximate_qep import ApproximateQEP
 from ..qep import QEP
+
+
+def _sample_layer_outputs(inputs, rescale: bool = False):
+    r"""
+    Samples of the outputs of a hidden layer, given its (multitask) output distribution.
+
+    For the consistent Q-EP the layer is a GP given its mixing variable :math:`\xi_\ell`, which is shared by all the
+    data and all the outputs of the layer: draw :math:`\xi_\ell\sim q(\xi_\ell)` (one per sample, by inverting the
+    quadrature CDF, with implicit reparameterization gradients) and then the conditionally Gaussian marginals
+    :math:`h=m+\sqrt{v/\xi_\ell}\,z`. For the legacy Q-EP the marginals are sampled independently from legacy
+    univariate q-exponential distributions (as in QPyTorch v0.2).
+    """
+    if isinstance(inputs, LegacyMultitaskMultivariateQExponential):
+        return LegacyQExponential(loc=inputs.mean, scale=inputs.variance.sqrt(), power=inputs.power).rsample(
+            rescale=rescale
+        )
+    mean, variance = inputs.mean, inputs.variance
+    eps = torch.randn_like(mean)
+    if isinstance(inputs, MultivariateQExponential) and not inputs.is_gaussian:
+        xi = inputs.sample_mixing()  # batch_shape: one mixing variable per sample, shared across n x h
+        xi = xi.reshape(*xi.shape, *([1] * len(inputs.event_shape)))
+        eps = eps / xi.sqrt()
+        if rescale:
+            eps = eps / inputs.rescalor.reshape(*inputs.rescalor.shape, *([1] * (mean.dim() - inputs.rescalor.dim())))
+    return mean + variance.sqrt() * eps
+
+
+def _to_multitask(output):
+    """Turns the `... x h` batch output of a layer with `h` QEPs into an `... x n x h` multitask distribution."""
+    mean = output.loc.transpose(-1, -2)
+    covar = BlockDiagLinearOperator(output.lazy_covariance_matrix, block_dim=-3)
+    if isinstance(output, LegacyMultivariateQExponential):
+        return LegacyMultitaskMultivariateQExponential(mean, covar, power=output.power, interleaved=False)
+    if isinstance(output, MultivariateQExponential):
+        # the outputs of a layer share its mixing variable: the tilt must not vary along the output dimension
+        nu, rho = _tilt_without_dim(output, -1)
+        return MultitaskMultivariateQExponential(mean, covar, power=output.power, nu=nu, rho=rho, interleaved=False)
+    return MultitaskMultivariateNormal(mean, covar, interleaved=False)
 
 
 class _DeepQEPVariationalStrategy(object):
@@ -29,10 +77,17 @@ class _DeepQEPVariationalStrategy(object):
 
 
 class DeepQEPLayer(ApproximateQEP):
-    """
+    r"""
     Represents a layer in a deep QEP where inference is performed via the doubly stochastic method of
     Salimbeni et al., 2017. Upon calling, instead of returning a variational distribution q(f), returns samples
     from the variational distribution.
+
+    For the consistent Q-EP each layer is a multi-output Q-EP whose outputs share one mixing variable
+    :math:`\xi_\ell` (use a variational distribution with a scalar mixing tilt, i.e. `mixing_batch_shape=[]`, the
+    default); given :math:`\xi_\ell` the layer is a deep GP layer with amplitude :math:`1/\xi_\ell`, and samples of
+    :math:`\xi_\ell\sim q(\xi_\ell)` are propagated through the following layers. With a legacy variational
+    distribution (e.g. :class:`~qpytorch.variational.LegacyCholeskyVariationalDistribution`) the layer is that of the
+    legacy deep Q-EP (QPyTorch v0.2).
 
     See the documentation for __call__ below for more details below. Note that the behavior of __call__
     will change to be much more elegant with multiple batch dimensions; however, the interface doesn't really
@@ -74,8 +129,11 @@ class DeepQEPLayer(ApproximateQEP):
 
     def __call__(self, inputs, are_samples=False, **kwargs):
         deterministic_inputs = not are_samples
-        if isinstance(inputs, MultitaskMultivariateQExponential):
-            inputs = QExponential(loc=inputs.mean, scale=inputs.variance.sqrt(), power=inputs.power).rsample(rescale=kwargs.pop('rescale', False))
+        if isinstance(
+            inputs,
+            (MultitaskMultivariateQExponential, LegacyMultitaskMultivariateQExponential, MultitaskMultivariateNormal),
+        ):
+            inputs = _sample_layer_outputs(inputs, rescale=kwargs.pop("rescale", False))
             deterministic_inputs = False
 
         if settings.debug.on():
@@ -99,9 +157,7 @@ class DeepQEPLayer(ApproximateQEP):
         # Now run samples through the QEP
         output = ApproximateQEP.__call__(self, inputs, **kwargs)
         if self.output_dims is not None:
-            mean = output.loc.transpose(-1, -2)
-            covar = BlockDiagLinearOperator(output.lazy_covariance_matrix, block_dim=-3)
-            output = MultitaskMultivariateQExponential(mean, covar, power=output.power, interleaved=False)
+            output = _to_multitask(output)
 
         # Maybe expand inputs?
         if deterministic_inputs:

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import math
 from typing import Optional, Tuple, Union
 
@@ -50,6 +52,7 @@ class UnwhitenedVariationalStrategy(_VariationalStrategy):
         parameters of the model).
     :param jitter_val: Amount of diagonal jitter to add for Cholesky factorization numerical stability
     """
+
     has_fantasy_strategy = True
 
     @cached(name="cholesky_factor", ignore_args=True)
@@ -63,21 +66,20 @@ class UnwhitenedVariationalStrategy(_VariationalStrategy):
     def prior_distribution(self) -> Union[MultivariateNormal, MultivariateQExponential]:
         out = self.model.forward(self.inducing_points)
         if hasattr(self.model, 'power'):
-            res = MultivariateQExponential(out.mean, out.lazy_covariance_matrix.add_jitter(), power=self.model.power)
+            res = self._qep(out.mean, out.lazy_covariance_matrix.add_jitter())
         else:
             res = MultivariateNormal(out.mean, out.lazy_covariance_matrix.add_jitter())
         return res
 
     @property
     @cached(name="pseudo_points_memo")
-    def pseudo_points(self) -> Tuple[Tensor, Tensor]:
+    def pseudo_points(self) -> tuple[Tensor, Tensor]:
         # TODO: implement for other distributions
         # retrieve the variational mean, m and covariance matrix, S.
         if not isinstance(self._variational_distribution, CholeskyVariationalDistribution):
             raise NotImplementedError(
-                "Only CholeskyVariationalDistribution has pseudo-point support currently, ",
-                "but your _variational_distribution is a ",
-                self._variational_distribution.__name__,
+                "Only CholeskyVariationalDistribution has pseudo-point support currently, "
+                f"but your _variational_distribution is a {type(self._variational_distribution).__name__}"
             )
 
         # retrieve the variational mean, m and covariance matrix, S.
@@ -127,7 +129,8 @@ class UnwhitenedVariationalStrategy(_VariationalStrategy):
         x: Tensor,
         inducing_points: Tensor,
         inducing_values: Tensor,
-        variational_inducing_covar: Optional[LinearOperator] = None,
+        variational_inducing_covar: LinearOperator | None = None,
+        diag: bool = True,
         **kwargs,
     ) -> Union[MultivariateNormal, MultivariateQExponential]:
         # If our points equal the inducing points, we're done
@@ -136,7 +139,7 @@ class UnwhitenedVariationalStrategy(_VariationalStrategy):
                 raise RuntimeError
             else:
                 if hasattr(self.model, 'power'):
-                    return MultivariateQExponential(inducing_values, variational_inducing_covar, power=self.model.power)
+                    return self._qep(inducing_values, variational_inducing_covar, tilted=True)
                 else:
                     return MultivariateNormal(inducing_values, variational_inducing_covar)
 
@@ -168,7 +171,7 @@ class UnwhitenedVariationalStrategy(_VariationalStrategy):
             )
             predictive_covar = ZeroLinearOperator(test_mean.size(-1), test_mean.size(-1))
             if hasattr(self.model, 'power'):
-                return MultivariateQExponential(predictive_mean, predictive_covar, power=self.model.power)
+                return self._qep(predictive_mean, predictive_covar, tilted=True)
             else:
                 return MultivariateNormal(predictive_mean, predictive_covar)
 
@@ -188,7 +191,7 @@ class UnwhitenedVariationalStrategy(_VariationalStrategy):
         # Cache the kernel matrix with the cached CG calls
         if self.training:
             if hasattr(self.model, 'power'):
-                prior_dist = MultivariateQExponential(induc_mean, induc_induc_covar, power=self.model.power)
+                prior_dist = self._qep(induc_mean, induc_induc_covar)
             else:
                 prior_dist = MultivariateNormal(induc_mean, induc_induc_covar)
             add_to_cache(self, "prior_distribution_memo", prior_dist)
@@ -220,6 +223,6 @@ class UnwhitenedVariationalStrategy(_VariationalStrategy):
 
         # Done!
         if hasattr(self.model, 'power'):
-            return MultivariateQExponential(predictive_mean, predictive_covar, power=self.model.power)
+            return self._qep(predictive_mean, predictive_covar, tilted=True)
         else:
             return MultivariateNormal(predictive_mean, predictive_covar)

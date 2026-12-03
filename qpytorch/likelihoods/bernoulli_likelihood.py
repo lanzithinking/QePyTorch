@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import warnings
 from typing import Any, Union
 
@@ -8,6 +10,7 @@ from torch import Tensor
 from torch.distributions import Bernoulli
 
 from ..distributions import base_distributions, MultivariateNormal, MultivariateQExponential
+from ..utils.quadrature import mixing_gauss_rule
 from ..functions import log_normal_cdf
 from .likelihood import _OneDimensionalLikelihood
 
@@ -52,8 +55,15 @@ class BernoulliLikelihood(_OneDimensionalLikelihood):
         """
         mean = function_dist.mean
         var = function_dist.variance
-        link = mean.div(torch.sqrt(1 + var))
-        output_probs = base_distributions.Normal(0, 1).cdf(link)
+        rule = mixing_gauss_rule(function_dist)
+        if rule is None:
+            link = mean.div(torch.sqrt(1 + var))
+            output_probs = base_distributions.Normal(0, 1).cdf(link)
+        else:
+            # consistent Q-EP: f = m + sqrt(v / xi) z, so P(y = 1) = E[Phi(m / sqrt(1 + v / xi))]
+            xi, w = rule
+            link = mean.div(torch.sqrt(1 + var / xi))
+            output_probs = (w * base_distributions.Normal(0, 1).cdf(link)).sum(0)
         return base_distributions.Bernoulli(probs=output_probs)
 
     def expected_log_prob(

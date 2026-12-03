@@ -76,7 +76,8 @@ class TestKISSQEPMultiplicativeRegression(unittest.TestCase):
         qep_model.train()
         likelihood.train()
 
-        optimizer = optim.Adam(qep_model.parameters(), lr=0.2)
+        # lr=0.2 (GPyTorch) makes the predictive error of the consistent Q-EP oscillate in the first 30 iterations
+        optimizer = optim.Adam(qep_model.parameters(), lr=0.1)
         optimizer.n_iter = 0
         for _ in range(20):
             optimizer.zero_grad()

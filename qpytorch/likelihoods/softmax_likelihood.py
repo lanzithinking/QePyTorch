@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import warnings
-from typing import Any, Optional, Union
+from typing import Any
 
 import torch
 from torch import Tensor
 from torch.distributions import Categorical, Distribution
 
-from ..distributions import base_distributions, MultitaskMultivariateNormal, MultitaskMultivariateQExponential
+from ..distributions import (
+    base_distributions,
+    LegacyMultitaskMultivariateQExponential,
+    LegacyMultivariateQExponential,
+    MultitaskMultivariateNormal,
+    MultitaskMultivariateQExponential,
+)
 from ..priors import Prior
 from .likelihood import Likelihood
 
@@ -32,10 +40,10 @@ class SoftmaxLikelihood(Likelihood):
 
     def __init__(
         self,
-        num_features: Optional[int] = None,
+        num_features: int | None = None,
         num_classes: int = None,  # pyre-fixme[9]
         mixing_weights: bool = True,
-        mixing_weights_prior: Optional[Prior] = None,
+        mixing_weights_prior: Prior | None = None,
     ) -> None:
         super().__init__()
         if num_classes is None:
@@ -53,7 +61,7 @@ class SoftmaxLikelihood(Likelihood):
                 self.register_prior("mixing_weights_prior", mixing_weights_prior, "mixing_weights")
         else:
             self.num_features = num_classes
-            self.mixing_weights: Optional[torch.nn.Parameter] = None
+            self.mixing_weights: torch.nn.Parameter | None = None
 
     def forward(self, function_samples: Tensor, *params: Any, **kwargs: Any) -> Categorical:
         num_data, num_features = function_samples.shape[-2:]
@@ -87,11 +95,16 @@ class SoftmaxLikelihood(Likelihood):
                     DeprecationWarning,
                 )
                 input = MultitaskMultivariateNormal.from_batch_mvn(input)
-            elif not isinstance(input, MultitaskMultivariateQExponential) and hasattr(input, 'power'):
+            elif not isinstance(
+                input, (MultitaskMultivariateQExponential, LegacyMultitaskMultivariateQExponential)
+            ) and hasattr(input, 'power'):
                 warnings.warn(
                     "The input to SoftmaxLikelihood should be a MultitaskMultivariateQExponential (num_data x num_tasks). "
                     "Batch MultivariateQExponential inputs (num_tasks x num_data) will be deprectated.",
                     DeprecationWarning,
                 )
-                input = MultitaskMultivariateQExponential.from_batch_qep(input)
+                if isinstance(input, LegacyMultivariateQExponential):
+                    input = LegacyMultitaskMultivariateQExponential.from_batch_qep(input)
+                else:
+                    input = MultitaskMultivariateQExponential.from_batch_qep(input)
         return super().__call__(input, *args, **kwargs)

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 from gpytorch.priors.horseshoe_prior import HorseshoePrior
 from gpytorch.priors.lkj_prior import LKJCholeskyFactorPrior, LKJCovariancePrior, LKJPrior
 from gpytorch.priors.prior import Prior
@@ -13,6 +15,7 @@ from gpytorch.priors.torch_priors import (
     NormalPrior,
     UniformPrior,
 )
+from .legacy_qep_priors import LegacyMultivariateQExponentialPrior, LegacyQExponentialPrior
 from .qep_priors import (
     MultivariateQExponentialPrior,
     QExponentialPrior,
@@ -35,6 +38,8 @@ __all__ = [
     "MultivariateQExponentialPrior",
     "NormalPrior",
     "QExponentialPrior",
+    "LegacyQExponentialPrior",
+    "LegacyMultivariateQExponentialPrior",
     "SmoothedBoxPrior",
     "UniformPrior",
     # "InverseWishartPrior",

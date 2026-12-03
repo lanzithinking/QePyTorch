@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 from linear_operator.operators import MaskedLinearOperator
 
 from .. import settings
-from ..distributions import MultivariateNormal, MultivariateQExponential
+from ..distributions import LegacyMultivariateQExponential, MultivariateNormal, MultivariateQExponential
+from ..models.exact_prediction_strategies import _prior_kwargs
 from ..likelihoods import _GaussianLikelihoodBase, _QExponentialLikelihoodBase
 from .marginal_log_likelihood import MarginalLogLikelihood
 
@@ -59,7 +62,7 @@ class ExactMarginalLogLikelihood(MarginalLogLikelihood):
         :rtype: torch.Tensor
         :return: Exact MLL. Output shape corresponds to batch shape of the model/input data.
         """
-        if not isinstance(function_dist, (MultivariateNormal, MultivariateQExponential)):
+        if not isinstance(function_dist, (MultivariateNormal, MultivariateQExponential, LegacyMultivariateQExponential)):
             raise RuntimeError("ExactMarginalLogLikelihood can only operate on Gaussian or Q-Exponential random variables")
 
         # Determine output likelihood
@@ -75,13 +78,19 @@ class ExactMarginalLogLikelihood(MarginalLogLikelihood):
                         output.lazy_covariance_matrix, observed.reshape(-1), observed.reshape(-1)
                     ),
                 )
-            elif isinstance(function_dist, MultivariateQExponential):
-                output = MultivariateQExponential(
+            else:
+                # keep the mixing law (consistent Q-EP) or the power (legacy Q-EP) of the marginal
+                qep_class = (
+                    LegacyMultivariateQExponential
+                    if isinstance(output, LegacyMultivariateQExponential)
+                    else MultivariateQExponential
+                )
+                output = qep_class(
                     mean=output.mean[..., observed],
                     covariance_matrix=MaskedLinearOperator(
                         output.lazy_covariance_matrix, observed.reshape(-1), observed.reshape(-1)
                     ),
-                    power=output.power
+                    **_prior_kwargs(output),
                 )
             target = target[..., observed]
         elif settings.observation_nan_policy.value() == "fill":
@@ -89,6 +98,9 @@ class ExactMarginalLogLikelihood(MarginalLogLikelihood):
 
         # Get the log prob of the marginal distribution
         res = output.log_prob(target)
+        for added_loss_term in self.model.added_loss_terms():
+            if hasattr(added_loss_term, "set_marginal"):  # e.g. the bound of the consistent Q-EP for SQEPR
+                added_loss_term.set_marginal(output, target)
         res = self._add_other_terms(res, params)
 
         # Scale by the amount of data we have

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 from gpytorch.means.constant_mean import ConstantMean
 from gpytorch.means.constant_mean_grad import ConstantMeanGrad
 from gpytorch.means.constant_mean_gradgrad import ConstantMeanGradGrad

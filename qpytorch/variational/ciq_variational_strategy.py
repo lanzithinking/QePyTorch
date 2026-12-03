@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
 from typing import Optional, Tuple, Union
 
 import torch
@@ -10,7 +11,7 @@ from torch import Tensor
 from torch.autograd.function import FunctionCtx
 
 from .. import settings
-from ..distributions import Delta, Distribution, MultivariateNormal, MultivariateQExponential
+from ..distributions import Delta, Distribution, LegacyMultivariateQExponential, MultivariateNormal, MultivariateQExponential
 from ..module import Module
 from gpytorch.utils.memoize import cached
 from ._variational_strategy import _VariationalStrategy
@@ -40,7 +41,7 @@ class _NgdInterpTerms(torch.autograd.Function):
         interp_term: torch.Tensor,
         natural_vec: torch.Tensor,
         natural_mat: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Compute precision
         prec = natural_mat.mul(-2.0)
         diag = prec.diagonal(dim1=-1, dim2=-2).unsqueeze(-1)
@@ -85,7 +86,7 @@ class _NgdInterpTerms(torch.autograd.Function):
     @staticmethod
     def backward(
         ctx: FunctionCtx, interp_mean_grad: torch.Tensor, interp_var_grad: torch.Tensor, kl_div_grad: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None]:
         # Get the saved terms
         interp_term, s_times_interp_term, interp_mean, natural_vec, expec_vec, prec = ctx.saved_tensors
 
@@ -178,7 +179,7 @@ class CiqVariationalStrategy(_VariationalStrategy):
         )
         ones = torch.ones_like(zeros)
         if hasattr(self.model, 'power'):
-            res = MultivariateQExponential(zeros, DiagLinearOperator(ones), power=self.model.power)
+            res = self._qep(zeros, DiagLinearOperator(ones))
         else:
             res = MultivariateNormal(zeros, DiagLinearOperator(ones))
         return res
@@ -198,13 +199,13 @@ class CiqVariationalStrategy(_VariationalStrategy):
         x: torch.Tensor,
         inducing_points: torch.Tensor,
         inducing_values: torch.Tensor,
-        variational_inducing_covar: Optional[LinearOperator] = None,
-        *params,
+        variational_inducing_covar: LinearOperator | None = None,
+        diag: bool = True,
         **kwargs,
     ) -> Union[MultivariateNormal, MultivariateQExponential]:
         # Compute full prior distribution
         full_inputs = torch.cat([inducing_points, x], dim=-2)
-        full_output = self.model.forward(full_inputs, *params, **kwargs)
+        full_output = self.model.forward(full_inputs, **kwargs)
         full_covar = full_output.lazy_covariance_matrix
 
         # Covariance terms
@@ -260,7 +261,7 @@ class CiqVariationalStrategy(_VariationalStrategy):
 
         # Return the distribution
         if hasattr(self.model, 'power'):
-            return MultivariateQExponential(predictive_mean, predictive_covar, power=self.model.power)
+            return self._qep(predictive_mean, predictive_covar, tilted=True)
         else:
             return MultivariateNormal(predictive_mean, predictive_covar)
 
@@ -282,7 +283,7 @@ class CiqVariationalStrategy(_VariationalStrategy):
         else:
             return super().kl_divergence()
 
-    def __call__(self, x: torch.Tensor, prior: bool = False, *params, **kwargs) -> Union[MultivariateNormal, MultivariateQExponential]:
+    def __call__(self, x: torch.Tensor, prior: bool = False, diag: bool = True, **kwargs) -> Union[MultivariateNormal, MultivariateQExponential]:
         # This is mostly the same as _VariationalStrategy.__call__()
         # but with special rules for natural gradient descent (to prevent O(M^3) computation)
 
@@ -320,20 +321,21 @@ class CiqVariationalStrategy(_VariationalStrategy):
                 inducing_points,
                 inducing_values=None,
                 variational_inducing_covar=None,
-                *params,
+                diag=diag,
                 **kwargs,
             )
         else:
             # Get p(u)/q(u)
             variational_dist_u = self.variational_distribution
 
-            if isinstance(variational_dist_u, (MultivariateNormal, MultivariateQExponential)):
+            if isinstance(variational_dist_u, (MultivariateNormal, MultivariateQExponential, LegacyMultivariateQExponential)):
                 return Module.__call__(
                     self,
                     x,
                     inducing_points,
                     inducing_values=variational_dist_u.mean,
                     variational_inducing_covar=variational_dist_u.lazy_covariance_matrix,
+                    diag=diag,
                     **kwargs,
                 )
             elif isinstance(variational_dist_u, Delta):
@@ -343,10 +345,11 @@ class CiqVariationalStrategy(_VariationalStrategy):
                     inducing_points,
                     inducing_values=variational_dist_u.mean,
                     variational_inducing_covar=None,
+                    diag=diag,
                     **kwargs,
                 )
             else:
                 raise RuntimeError(
-                    f"Invalid variational distribuition ({type(variational_dist_u)}). "
+                    f"Invalid variational distribution ({type(variational_dist_u)}). "
                     "Expected a multivariate normal (q-exponential) or a delta distribution."
                 )

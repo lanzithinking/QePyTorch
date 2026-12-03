@@ -4,6 +4,7 @@ import math
 import unittest
 from itertools import product
 
+import numpy as np
 import torch
 from linear_operator import to_linear_operator
 from linear_operator.operators import DenseLinearOperator, DiagLinearOperator, LinearOperator, RootLinearOperator
@@ -12,6 +13,19 @@ from torch.distributions import MultivariateNormal as TMultivariateNormal
 from qpytorch.distributions import MultivariateQExponential
 from qpytorch.test import BaseTestCase
 from gpytorch.test.utils import least_used_cuda_device
+
+
+def _log_prob_q1(values, mean, var):
+    r"""
+    Reference log density of the consistent q-ED with q = 1 and a diagonal scale matrix: for q = 1, 1/xi is
+    exponential with mean 8, so M_d(r) = (4r)^{(2-d)/4} K_{1-d/2}(sqrt(r)/2) / 4 (modified Bessel function).
+    """
+    from scipy.special import kv
+
+    d = values.shape[-1]
+    r = ((values - mean).square() / var).sum(-1).double()
+    log_M = (2 - d) / 4 * torch.log(4 * r) + torch.as_tensor(np.asarray(kv(1 - d / 2, (r.sqrt() / 2).cpu().numpy())), dtype=torch.double).log() - math.log(4)
+    return -0.5 * (d * math.log(2 * math.pi) + var.log().sum(-1).double()) + log_M
 
 
 class TestMultivariateQExponential(BaseTestCase, unittest.TestCase):
@@ -37,11 +51,15 @@ class TestMultivariateQExponential(BaseTestCase, unittest.TestCase):
             qep_divby2 = qep / 2
             self.assertAllClose(qep_divby2.mean, qep.mean / 2)
             self.assertAllClose(qep_divby2.covariance_matrix, qep.covariance_matrix / 4)
-            self.assertAlmostEqual(qep.entropy().item(), 5.1988, places=4)
-            self.assertAlmostEqual(qep.log_prob(torch.zeros(3, device=device, dtype=dtype)).item(), -5.5486, places=4)
+            # consistent q-ED (q = 1): Bessel closed form of the density; entropy against Monte Carlo
+            expected = _log_prob_q1(torch.zeros(3, device=device, dtype=dtype), mean, covmat.diagonal()).item()
+            self.assertAlmostEqual(expected, -5.6694, places=3)
+            self.assertAlmostEqual(qep.log_prob(torch.zeros(3, device=device, dtype=dtype)).item(), expected, places=4)
             logprob = qep.log_prob(torch.zeros(2, 3, device=device, dtype=dtype))
-            logprob_expected = torch.tensor([-5.5486, -5.5486], device=device, dtype=dtype)
+            logprob_expected = torch.tensor([expected, expected], device=device, dtype=dtype)
             self.assertAllClose(logprob, logprob_expected)
+            samples = qep.sample(torch.Size([100000]))
+            self.assertLess(abs(qep.entropy().item() + qep.log_prob(samples).mean().item()), 5e-2)
             conf_lower, conf_upper = qep.confidence_region()
             self.assertAllClose(conf_lower, qep.mean - 2 * qep.stddev)
             self.assertAllClose(conf_upper, qep.mean + 2 * qep.stddev)
@@ -76,12 +94,14 @@ class TestMultivariateQExponential(BaseTestCase, unittest.TestCase):
             qep_divby2 = qep / 2
             self.assertAllClose(qep_divby2.mean, qep.mean / 2)
             self.assertAllClose(qep_divby2.covariance_matrix, qep.covariance_matrix / 4)
-            self.assertAllClose(qep.entropy(), 5.1988 * torch.ones(2, device=device, dtype=dtype))
+            expected = _log_prob_q1(torch.zeros(3, device=device, dtype=dtype), mean, covmat.diagonal()).item()
+            entropy = MultivariateQExponential(mean, covmat, power).entropy()
+            self.assertAllClose(qep.entropy(), entropy * torch.ones(2, device=device, dtype=dtype))
             logprob = qep.log_prob(torch.zeros(2, 3, device=device, dtype=dtype))
-            logprob_expected = -5.5486 * torch.ones(2, device=device, dtype=dtype)
+            logprob_expected = expected * torch.ones(2, device=device, dtype=dtype)
             self.assertAllClose(logprob, logprob_expected)
             logprob = qep.log_prob(torch.zeros(2, 2, 3, device=device, dtype=dtype))
-            logprob_expected = -5.5486 * torch.ones(2, 2, device=device, dtype=dtype)
+            logprob_expected = expected * torch.ones(2, 2, device=device, dtype=dtype)
             self.assertAllClose(logprob, logprob_expected)
             conf_lower, conf_upper = qep.confidence_region()
             self.assertAllClose(conf_lower, qep.mean - 2 * qep.stddev)
@@ -399,6 +419,45 @@ class TestMultivariateQExponential(BaseTestCase, unittest.TestCase):
         # Should not raise error up to 2 or -3.
         qep.unsqueeze(2)
         qep.unsqueeze(-3)
+    def test_log_prob_q1_bessel(self):
+        for dtype in (torch.float, torch.double):
+            mean = torch.randn(3, 5, dtype=dtype)
+            var = torch.rand(3, 5, dtype=dtype) + 0.2
+            values = torch.randn(3, 5, dtype=dtype)
+            res = MultivariateQExponential(mean, DiagLinearOperator(var), torch.tensor(1.0)).log_prob(values)
+            self.assertAllClose(res, _log_prob_q1(values, mean, var).to(dtype), rtol=1e-4, atol=1e-4)
+
+    def test_kolmogorov_consistency(self):
+        # the marginal of the first two coordinates of a consistent q-ED_3 is the consistent q-ED_2:
+        # integrate the density of q-ED_3 over u_3 (Gauss-Legendre after u_3 = c + 2 tan(theta))
+        x, w = np.polynomial.legendre.leggauss(4000)
+        theta = torch.tensor(x * math.pi / 2, dtype=torch.double)
+        weights = torch.tensor(w * math.pi / 2, dtype=torch.double) * 2 / torch.cos(theta).square()
+        for q in (0.5, 1.0, 1.5):
+            mean = torch.tensor([0.2, -0.4, 1.0], dtype=torch.double)
+            L = torch.tensor([[1.0, 0.0, 0.0], [0.5, 1.2, 0.0], [-0.3, 0.4, 0.8]], dtype=torch.double)
+            covmat = L @ L.T
+            qep3 = MultivariateQExponential(mean, covmat, q)
+            qep2 = MultivariateQExponential(mean[:2], covmat[:2, :2], q)
+            for u12 in ([0.3, 0.1], [-1.5, 2.0]):
+                u12 = torch.tensor(u12, dtype=torch.double)
+                u3 = 1.0 + 2 * torch.tan(theta)
+                points = torch.cat([u12.expand(len(u3), 2), u3.unsqueeze(-1)], dim=-1)
+                marginal = (qep3.log_prob(points).exp() * weights).sum()
+                self.assertAlmostEqual(marginal.log().item(), qep2.log_prob(u12).item(), places=4)
+
+    def test_covariance_rescalor(self):
+        # Cov(u) = kappa_q C, with kappa_q = E[1/xi] independent of the dimension
+        torch.manual_seed(0)
+        covmat = torch.tensor([[2.0, 0.6], [0.6, 1.0]], dtype=torch.double)
+        for q in (1.0, 1.5):
+            qep = MultivariateQExponential(torch.zeros(2, dtype=torch.double), covmat, q)
+            samples = qep.sample(torch.Size([200000]))
+            emp = samples.T.cov()
+            self.assertAllClose(emp / qep.rescalor.square(), covmat, rtol=5e-2, atol=5e-2)
+            rescaled = qep.sample(torch.Size([200000]), rescale=True)
+            self.assertAllClose(rescaled.T.cov(), covmat, rtol=5e-2, atol=5e-2)
+
 
 if __name__ == "__main__":
     unittest.main()

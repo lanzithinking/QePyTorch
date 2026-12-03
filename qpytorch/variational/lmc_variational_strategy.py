@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-from typing import Optional, Union
+from __future__ import annotations
 
 import torch
 from linear_operator.operators import KroneckerProductLinearOperator, RootLinearOperator
@@ -8,7 +8,15 @@ from linear_operator.utils.interpolation import left_interp
 from torch import LongTensor, Tensor
 
 from .. import settings
-from ..distributions import MultitaskMultivariateNormal, MultitaskMultivariateQExponential, MultivariateNormal, MultivariateQExponential
+from ..distributions import (
+    LegacyMultitaskMultivariateQExponential,
+    LegacyMultivariateQExponential,
+    MultitaskMultivariateNormal,
+    MultitaskMultivariateQExponential,
+    MultivariateNormal,
+    MultivariateQExponential,
+)
+from ..models.exact_prediction_strategies import _prior_kwargs
 from ..module import Module
 from ._variational_strategy import _VariationalStrategy
 
@@ -111,7 +119,7 @@ class LMCVariationalStrategy(_VariationalStrategy):
         num_tasks: int,
         num_latents: int = 1,
         latent_dim: int = -1,
-        jitter_val: Optional[float] = None,
+        jitter_val: float | None = None,
     ):
         Module.__init__(self)
         self.base_variational_strategy = base_variational_strategy
@@ -161,7 +169,13 @@ class LMCVariationalStrategy(_VariationalStrategy):
         return super().kl_divergence().sum(dim=self.latent_dim)
 
     def __call__(
-        self, x: Tensor, prior: bool = False, task_indices: Optional[LongTensor] = None, **kwargs
+        self,
+        x: Tensor,
+        *,
+        task_indices: Optional[LongTensor] = None,
+        prior: bool = False,
+        diag: bool = True,
+        **kwargs,
     ) -> Union[MultitaskMultivariateNormal, MultitaskMultivariateQExponential, MultivariateNormal, MultivariateQExponential]:
         r"""
         Computes the variational (or prior) distribution
@@ -194,7 +208,7 @@ class LMCVariationalStrategy(_VariationalStrategy):
         :rtype: ~gpytorch.distributions.MultitaskMultivariateNormal (~qpytorch.distributions.MultitaskMultivariateQExponential) (... x N x num_tasks)
             or ~gpytorch.distributions.MultivariateNormal (~qpytorch.distributions.MultivariateQExponential) (... x N)
         """
-        latent_dist = self.base_variational_strategy(x, prior=prior, **kwargs)
+        latent_dist = self.base_variational_strategy(x, prior=prior, diag=False, **kwargs)
         num_batch = len(latent_dist.batch_shape)
         latent_dim = num_batch + self.latent_dim
 
@@ -221,8 +235,12 @@ class LMCVariationalStrategy(_VariationalStrategy):
             # Done!
             if isinstance(latent_dist, MultivariateNormal):
                 function_dist = MultitaskMultivariateNormal(mean, covar)
-            elif isinstance(latent_dist, MultivariateQExponential):
-                function_dist = MultitaskMultivariateQExponential(mean, covar, power=latent_dist.power)
+            elif isinstance(latent_dist, LegacyMultivariateQExponential):
+                function_dist = LegacyMultitaskMultivariateQExponential(mean, covar, power=latent_dist.power)
+            else:
+                # consistent Q-EP: the latent functions share one mixing variable, so their linear combinations are
+                # a (multitask) Q-EP with the same mixing law
+                function_dist = MultitaskMultivariateQExponential(mean, covar, **latent_dist.mixing_kwargs)
 
         else:
             # Each data point will get a single output corresponding to a single task
@@ -240,9 +258,6 @@ class LMCVariationalStrategy(_VariationalStrategy):
             covar = covar.add_jitter(self.jitter_val)
 
             # Done!
-            if isinstance(latent_dist, MultivariateNormal):
-                function_dist = MultivariateNormal(mean, covar)
-            elif isinstance(latent_dist, MultivariateQExponential):
-                function_dist = MultivariateQExponential(mean, covar, power=latent_dist.power)
+            function_dist = latent_dist.__class__(mean, covar, **_prior_kwargs(latent_dist))
 
         return function_dist

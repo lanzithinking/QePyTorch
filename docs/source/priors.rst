@@ -62,6 +62,20 @@ Standard Priors
 .. autoclass:: QExponentialPrior
    :members:
 
+:hlmod:`LegacyMultivariateQExponentialPrior`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LegacyMultivariateQExponentialPrior
+   :members:
+
+
+:hlmod:`LegacyQExponentialPrior`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LegacyQExponentialPrior
+   :members:
+
+
 :hidden:`SmoothedBoxPrior`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

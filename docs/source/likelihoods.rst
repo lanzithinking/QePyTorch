@@ -103,6 +103,20 @@ reduce the variance when computing approximate GP/QEP objective functions.
    :members:
 
 
+:hidden:`NegativeBinomialLikelihood`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: NegativeBinomialLikelihood
+   :members:
+
+
+:hidden:`PoissonLikelihood`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: PoissonLikelihood
+   :members:
+
+
 :hidden:`StudentTLikelihood`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -151,3 +165,52 @@ where :math:`t` is the number of output dimensions.)
 
 .. autoclass:: SoftmaxLikelihood
    :members:
+
+
+Legacy Q-Exponential Likelihoods
+---------------------------------
+
+Likelihoods of the legacy Q-EP of QPyTorch v0.2 (Li et al., 2023), kept for comparison.
+
+:hlmod:`LegacyQExponentialLikelihood`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LegacyQExponentialLikelihood
+   :members:
+
+
+:hlmod:`LegacyQExponentialLikelihoodWithMissingObs`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LegacyQExponentialLikelihoodWithMissingObs
+   :members:
+
+
+:hlmod:`LegacyFixedNoiseQExponentialLikelihood`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LegacyFixedNoiseQExponentialLikelihood
+   :members:
+
+
+:hlmod:`LegacyQExponentialDirichletClassificationLikelihood`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LegacyQExponentialDirichletClassificationLikelihood
+   :members:
+
+
+:hlmod:`LegacyMultitaskQExponentialLikelihood`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LegacyMultitaskQExponentialLikelihood
+   :members:
+
+
+:hlmod:`LegacyHadamardQExponentialLikelihood`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LegacyHadamardQExponentialLikelihood
+   :members:
+
+

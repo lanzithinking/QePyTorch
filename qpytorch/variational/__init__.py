@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 from ._variational_distribution import _VariationalDistribution
 from ._variational_strategy import _VariationalStrategy
 from .additive_grid_interpolation_variational_strategy import AdditiveGridInterpolationVariationalStrategy
@@ -11,6 +13,13 @@ from .grid_interpolation_variational_strategy import GridInterpolationVariationa
 from .independent_multitask_variational_strategy import (
     IndependentMultitaskVariationalStrategy,
     # MultitaskVariationalStrategy,
+)
+from .large_batch_variational_strategy import LargeBatchVariationalStrategy
+from .legacy_variational_distribution import (
+    LegacyCholeskyVariationalDistribution,
+    LegacyMeanFieldVariationalDistribution,
+    LegacyNaturalVariationalDistribution,
+    LegacyTrilNaturalVariationalDistribution,
 )
 from .lmc_variational_strategy import LMCVariationalStrategy
 from .multitask_variational_strategy import MultitaskVariationalStrategy
@@ -31,6 +40,7 @@ __all__ = [
     "GridInterpolationVariationalStrategy",
     "IndependentMultitaskVariationalStrategy",
     "LMCVariationalStrategy",
+    "LargeBatchVariationalStrategy",
     "MultitaskVariationalStrategy",
     "OrthogonallyDecoupledVariationalStrategy",
     "VariationalStrategy",
@@ -43,5 +53,9 @@ __all__ = [
     "_NaturalVariationalDistribution",
     "NaturalVariationalDistribution",
     "TrilNaturalVariationalDistribution",
+    "LegacyCholeskyVariationalDistribution",
+    "LegacyMeanFieldVariationalDistribution",
+    "LegacyNaturalVariationalDistribution",
+    "LegacyTrilNaturalVariationalDistribution",
     "NNVariationalStrategy",
 ]

@@ -1,20 +1,44 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import math
 import warnings
 from abc import ABC, abstractmethod
 from copy import deepcopy
-from typing import Any, Dict, Optional, Union
+from typing import Any
 
 import torch
 from torch import Tensor
 from torch.distributions import Distribution as _Distribution
 
 from .. import settings
-from ..distributions import base_distributions, MultivariateNormal, QExponential, MultivariateQExponential
+from ..distributions import (
+    base_distributions,
+    LegacyMultivariateQExponential,
+    LegacyQExponential,
+    MultivariateNormal,
+    MultivariateQExponential,
+    QExponential,
+)
 from ..module import Module
-from gpytorch.utils.quadrature import GaussHermiteQuadrature1D
+from ..utils.quadrature import QExponentialQuadrature1D
 from ..utils.warnings import GPInputWarning
+
+
+def _independent_marginals(function_dist: _Distribution) -> _Distribution:
+    r"""
+    The univariate marginals of `function_dist` (a batch of independent distributions with the same mean and
+    variance). For a consistent :class:`~qpytorch.distributions.MultivariateQExponential` they are
+    :class:`~qpytorch.distributions.QExponential` distributions with the same (possibly tilted) mixing law, which
+    are the exact marginals; for the legacy q-exponential distribution they are
+    :class:`~qpytorch.distributions.LegacyQExponential` distributions (as in QPyTorch v0.2).
+    """
+    if isinstance(function_dist, MultivariateQExponential):
+        return function_dist.to_marginal_dist()
+    if isinstance(function_dist, LegacyMultivariateQExponential):
+        return LegacyQExponential(function_dist.mean, function_dist.variance.sqrt(), function_dist.power)
+    return base_distributions.Normal(function_dist.mean, function_dist.variance.sqrt())
 
 
 class _Likelihood(Module, ABC):
@@ -36,11 +60,7 @@ class _Likelihood(Module, ABC):
             sample_shape = sample_shape[: -len(function_dist.batch_shape) - 1]
         if self.training:
             num_event_dims = len(function_dist.event_shape)
-            if isinstance(function_dist, MultivariateNormal):
-                function_dist = base_distributions.Normal(function_dist.mean, function_dist.variance.sqrt())
-            elif isinstance(function_dist, MultivariateQExponential):
-                function_dist = QExponential(function_dist.mean, function_dist.variance.sqrt(), function_dist.power)
-            function_dist = base_distributions.Independent(function_dist, num_event_dims - 1)
+            function_dist = base_distributions.Independent(_independent_marginals(function_dist), num_event_dims - 1)
         function_samples = function_dist.rsample(sample_shape)
         return self.forward(function_samples, *args, **kwargs)
 
@@ -55,7 +75,7 @@ class _Likelihood(Module, ABC):
     def forward(self, function_samples: Tensor, *args: Any, **kwargs: Any) -> _Distribution:
         raise NotImplementedError
 
-    def get_fantasy_likelihood(self, **kwargs: Any) -> "_Likelihood":
+    def get_fantasy_likelihood(self, **kwargs: Any) -> _Likelihood:
         return deepcopy(self)
 
     def log_marginal(
@@ -75,7 +95,7 @@ class _Likelihood(Module, ABC):
         if torch.is_tensor(input):
             return super().__call__(input, *args, **kwargs)  # pyre-ignore[7]
         # Marginal
-        elif isinstance(input, (MultivariateNormal, MultivariateQExponential)):
+        elif isinstance(input, (MultivariateNormal, MultivariateQExponential, LegacyMultivariateQExponential)):
             return self.marginal(input, *args, **kwargs)
         # Error
         else:
@@ -151,11 +171,9 @@ try:
         ) -> _Distribution:
             if self.training:
                 num_event_dims = len(function_dist.event_shape)
-                if isinstance(function_dist, _Distribution):
-                    function_dist = base_distributions.Normal(function_dist.mean, function_dist.variance.sqrt())
-                elif isinstance(function_dist, MultivariateQExponential):
-                    function_dist = QExponential(function_dist.mean, function_dist.variance.sqrt(), function_dist.power)
-                function_dist = base_distributions.Independent(function_dist, num_event_dims - 1)
+                function_dist = base_distributions.Independent(
+                    _independent_marginals(function_dist), num_event_dims - 1
+                )
 
             plate_name = self.name_prefix + ".num_particles_vectorized"
             num_samples = settings.num_likelihood_samples.value()
@@ -194,7 +212,7 @@ try:
 
         @abstractmethod
         def forward(
-            self, function_samples: Tensor, *args: Any, data: Dict[str, Tensor] = {}, **kwargs: Any
+            self, function_samples: Tensor, *args: Any, data: dict[str, Tensor] = {}, **kwargs: Any
         ) -> _Distribution:
             r"""
             Computes the conditional distribution :math:`p(\mathbf y \mid
@@ -209,7 +227,7 @@ try:
             """
             raise NotImplementedError
 
-        def get_fantasy_likelihood(self, **kwargs: Any) -> "_Likelihood":
+        def get_fantasy_likelihood(self, **kwargs: Any) -> _Likelihood:
             """"""
             return super().get_fantasy_likelihood(**kwargs)
 
@@ -368,8 +386,8 @@ try:
             # Marginal
             elif any(
                 [
-                    isinstance(input, (MultivariateNormal, MultivariateQExponential)),
-                    isinstance(input, (pyro.distributions.Normal, QExponential)),  # pyre-ignore[16]
+                    isinstance(input, (MultivariateNormal, MultivariateQExponential, LegacyMultivariateQExponential)),
+                    isinstance(input, (pyro.distributions.Normal, QExponential, LegacyQExponential)),  # pyre-ignore[16]
                     (
                         isinstance(input, pyro.distributions.Independent)  # pyre-ignore[16]
                         and isinstance(input.base_dist, pyro.distributions.Normal)  # pyre-ignore[16]
@@ -417,7 +435,7 @@ class _OneDimensionalLikelihood(Likelihood, ABC):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.quadrature = GaussHermiteQuadrature1D()
+        self.quadrature = QExponentialQuadrature1D()
 
     def expected_log_prob(
         self, observations: Tensor, function_dist: Union[MultivariateNormal, MultivariateQExponential], *args: Any, **kwargs: Any

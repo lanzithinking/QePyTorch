@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
+
+from __future__ import annotations
+
 import math
 from typing import Union
 import torch
 from torch import Tensor
 
-from ..distributions import MultivariateNormal, MultivariateQExponential
+from ..distributions import LegacyMultivariateQExponential, MultivariateNormal, MultivariateQExponential
+from ..distributions.qexponential_mixing import log_M
 from .exact_marginal_log_likelihood import ExactMarginalLogLikelihood
 
 
@@ -61,10 +65,30 @@ class LeaveOneOutPseudoLikelihood(ExactMarginalLogLikelihood):
         sigma2 = 1.0 / L._cholesky_solve(identity, upper=False).diagonal(dim1=-1, dim2=-2)  # 1 / diag(inv(K))
         mu = target - L._cholesky_solve((target - m).unsqueeze(-1), upper=False).squeeze(-1) * sigma2
         term1 = -0.5 * sigma2.log()
-        power = getattr(self.likelihood, 'power', torch.tensor(2.0))
-        term2 = -0.5 * (target - mu).abs()**power / sigma2**(power/2.)
-        res = (term1 + term2).sum(dim=-1)
-        if power!=2: res += (power/2.-1) * ((target - mu).abs().log() + term1).sum(dim=-1)
+        if isinstance(output, LegacyMultivariateQExponential):
+            # legacy Q-EP (Li et al., 2023)
+            power = output.power
+            term2 = -0.5 * (target - mu).abs() ** power / sigma2 ** (power / 2.0)
+            res = (term1 + term2).sum(dim=-1)
+            if power != 2:
+                res += (power / 2.0 - 1) * ((target - mu).abs().log() + term1).sum(dim=-1)
+        elif isinstance(output, MultivariateQExponential) and not output.is_gaussian:
+            # consistent Q-EP: y_i | y_{-i} ~ q-ED(mu_i, sigma2_i; nu + N - 1, rho + r_{-i}), with
+            # r_{-i} = r - (y_i - mu_i)^2 / sigma2_i, so that
+            # log p(y_i | y_{-i}) = -log(2 pi sigma2_i)/2 + log M_{nu+N}(rho + r) - log M_{nu+N-1}(rho + r_{-i})
+            num_data = target.size(-1)
+            z2 = (target - mu).square() / sigma2
+            r = L._cholesky_solve((target - m).unsqueeze(-1), upper=False).squeeze(-1).mul(target - m).sum(-1)
+            nu, rho = output.nu, output.rho
+            r_minus = (r.unsqueeze(-1) - z2).clamp_min(0.0)
+            nu_e, rho_e = (nu.unsqueeze(-1), rho.unsqueeze(-1)) if nu.dim() > 0 else (nu, rho)
+            log_ratio = log_M(output.power, nu + num_data, rho + r).unsqueeze(-1) - log_M(
+                output.power, nu_e + num_data - 1, rho_e + r_minus
+            )
+            res = (term1 + log_ratio.to(term1.dtype)).sum(dim=-1)
+        else:
+            term2 = -0.5 * (target - mu).square() / sigma2
+            res = (term1 + term2).sum(dim=-1)
 
         res = self._add_other_terms(res, params)
 

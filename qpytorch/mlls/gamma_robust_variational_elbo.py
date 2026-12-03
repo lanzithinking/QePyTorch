@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import math
 
 import numpy as np
 import torch
 
+from ..distributions import MultivariateQExponential
 from ..likelihoods import _GaussianLikelihoodBase, _QExponentialLikelihoodBase
+from ..utils.quadrature import _left_pad, mixing_gauss_rule
 from ._approximate_mll import _ApproximateMarginalLogLikelihood
 
 
@@ -34,6 +38,11 @@ class GammaRobustVariationalELBO(_ApproximateMarginalLogLikelihood):
     values.
 
     :math:`\beta` is a scaling constant for the KL divergence.
+
+    For the consistent Q-EP the term is taken in the augmented model with the shared mixing variable: given
+    :math:`\xi` both :math:`q(f_i)` and :math:`p(y_i\mid f_i,\xi)` are Gaussian (with variances divided by :math:`\xi`),
+    and the Gaussian formula is averaged over :math:`q(\xi)` by quadrature. For the legacy Q-EP the Gaussian
+    formula is used as in QPyTorch v0.2.
 
     .. note::
         This module will only work with :obj:`~qpytorch.likelihoods.GaussianLikelihood` or :obj:`~qpytorch.likelihoods.QExponentialLikelihood`.
@@ -81,22 +90,30 @@ class GammaRobustVariationalELBO(_ApproximateMarginalLogLikelihood):
         # Potentially reshape the noise to deal with the multitask case
         noise = noise.view(*noise.shape[:-1], *variational_dist_f.event_shape)
 
-        # adapted from https://github.com/JeremiasKnoblauch/GVIPublic/
-        mut = shifted_gamma * target / noise + muf / varf
-        sigmat = 1.0 / (shifted_gamma / noise + 1.0 / varf)
-        log_integral = -0.5 * shifted_gamma * torch.log(2.0 * math.pi * noise) - 0.5 * np.log1p(shifted_gamma)
-        log_tempered = (
-            -math.log(shifted_gamma)
-            - 0.5 * shifted_gamma * torch.log(2.0 * math.pi * noise)
-            - 0.5 * torch.log1p(shifted_gamma * varf / noise)
-            - 0.5 * (shifted_gamma * target.pow(2.0) / noise)
-            - 0.5 * muf.pow(2.0) / varf
-            + 0.5 * mut.pow(2.0) * sigmat
-        )
-        # TODO: verify for Q-Exponential
+        def gaussian_factor(muf, varf, noise):
+            # adapted from https://github.com/JeremiasKnoblauch/GVIPublic/
+            mut = shifted_gamma * target / noise + muf / varf
+            sigmat = 1.0 / (shifted_gamma / noise + 1.0 / varf)
+            log_integral = -0.5 * shifted_gamma * torch.log(2.0 * math.pi * noise) - 0.5 * np.log1p(shifted_gamma)
+            log_tempered = (
+                -math.log(shifted_gamma)
+                - 0.5 * shifted_gamma * torch.log(2.0 * math.pi * noise)
+                - 0.5 * torch.log1p(shifted_gamma * varf / noise)
+                - 0.5 * (shifted_gamma * target.pow(2.0) / noise)
+                - 0.5 * muf.pow(2.0) / varf
+                + 0.5 * mut.pow(2.0) * sigmat
+            )
+            factor = log_tempered + shifted_gamma / self.gamma * log_integral
+            return self.gamma * factor.exp()
 
-        factor = log_tempered + shifted_gamma / self.gamma * log_integral
-        factor = self.gamma * factor.exp()
+        rule = (
+            mixing_gauss_rule(variational_dist_f) if isinstance(variational_dist_f, MultivariateQExponential) else None
+        )
+        if rule is None:
+            factor = gaussian_factor(muf, varf, noise)
+        else:  # consistent Q-EP: Gaussian given the shared mixing variable xi ~ q(xi)
+            xi, w = (_left_pad(x, muf.dim()) for x in rule)
+            factor = (w * gaussian_factor(muf, varf / xi, noise / xi)).sum(0)
 
         # Do appropriate summation for multitask Gaussian (Q-Exponential) likelihoods
         num_event_dim = len(variational_dist_f.event_shape)

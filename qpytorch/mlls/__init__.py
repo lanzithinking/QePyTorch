@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import warnings
 
 from gpytorch.mlls.added_loss_term import AddedLossTerm

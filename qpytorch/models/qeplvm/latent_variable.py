@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import torch
 
 from ...module import Module
@@ -65,8 +67,14 @@ class MAPLatentVariable(LatentVariable):
 class VariationalLatentVariable(LatentVariable):
     """
     This class is used for QEPLVM models to recover a variational approximation of
-    the latent variable :math:`\\mathbf X`. The variational approximation will be
-    an isotropic Q-Exponential distribution.
+    the latent variable :math:`\\mathbf X`.
+
+    With a (consistent) q-exponential prior (e.g. :class:`~qpytorch.priors.QExponentialPrior` or
+    :class:`~qpytorch.priors.MultivariateQExponentialPrior`) the variational approximation is a Gaussian
+    :math:`q(\\mathbf X)=\\prod_n\\mathcal N(\\boldsymbol\\mu_n,\\mathbf S_n)` with diagonal :math:`\\mathbf S_n`, as in the
+    Bayesian cQEP-LVM, and the KL term is the bound of :class:`~qpytorch.mlls.KLQExponentialAddedLossTerm`.
+    With a legacy prior (e.g. :class:`~qpytorch.priors.LegacyQExponentialPrior`) it is an isotropic legacy
+    Q-Exponential distribution, as in QPyTorch v0.2.
 
     :param int n: Size of the latent space.
     :param int data_dim: Dimensionality of the :math:`\\mathbf Y` values.
@@ -91,12 +99,22 @@ class VariationalLatentVariable(LatentVariable):
         
         self.power = kwargs.pop('power', getattr(self.prior_x, 'power', torch.tensor(2.0)))
 
+    @property
+    def _legacy(self) -> bool:
+        from ...distributions import LegacyMultivariateQExponential, LegacyQExponential
+
+        return isinstance(self.prior_x, (LegacyQExponential, LegacyMultivariateQExponential))
+
     def forward(self):
-        from ...distributions import QExponential
+        from ...distributions import LegacyQExponential
         from ...mlls import KLQExponentialAddedLossTerm
 
         # Variational distribution over the latent variable q(x)
-        q_x = QExponential(self.q_mu, torch.nn.functional.softplus(self.q_log_sigma), power=self.power)
+        scale = torch.nn.functional.softplus(self.q_log_sigma)
+        if self._legacy:
+            q_x = LegacyQExponential(self.q_mu, scale, power=self.power)
+        else:
+            q_x = torch.distributions.Normal(self.q_mu, scale)
         x_kl = KLQExponentialAddedLossTerm(q_x, self.prior_x, self.n, self.data_dim)
         self.update_added_loss_term("x_kl", x_kl)  # Update the KL term
         return q_x.rsample()

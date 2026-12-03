@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import abc
 
 import torch
@@ -14,7 +16,6 @@ class _NaturalVariationalDistribution(_VariationalDistribution, abc.ABC):
     r"""Any :obj:`~qpytorch.variational._VariationalDistribution` which calculates
     natural gradients with respect to its parameters.
     """
-    pass
 
 
 class NaturalVariationalDistribution(_NaturalVariationalDistribution):
@@ -57,7 +58,7 @@ class NaturalVariationalDistribution(_NaturalVariationalDistribution):
         self.register_parameter(name="natural_vec", parameter=torch.nn.Parameter(scaled_mean_init))
         self.register_parameter(name="natural_mat", parameter=torch.nn.Parameter(neg_prec_init))
         
-        if 'power' in kwargs: self.power = kwargs.pop('power')
+        self._register_qep(kwargs)
 
     def forward(self):
         mean, chol_covar = _NaturalToMuVarSqrt.apply(self.natural_vec, self.natural_mat)
@@ -65,7 +66,7 @@ class NaturalVariationalDistribution(_NaturalVariationalDistribution):
         if not hasattr(self, 'power'):
             res = MultivariateNormal(mean, covar)
         else:
-            res = MultivariateQExponential(mean, covar, power=self.power)
+            res = self._qep(mean, covar)
         return res
 
     def initialize_variational_distribution(self, prior_dist):

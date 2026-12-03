@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import torch
 from linear_operator.operators import DiagLinearOperator
 
@@ -31,7 +33,7 @@ class MeanFieldVariationalDistribution(_VariationalDistribution):
         self.register_parameter(name="variational_mean", parameter=torch.nn.Parameter(mean_init))
         self.register_parameter(name="_variational_stddev", parameter=torch.nn.Parameter(covar_init))
         
-        if 'power' in kwargs: self.power = kwargs.pop('power')
+        self._register_qep(kwargs)
 
     @property
     def variational_stddev(self):
@@ -50,7 +52,7 @@ class MeanFieldVariationalDistribution(_VariationalDistribution):
         if not hasattr(self, 'power'):
             return MultivariateNormal(self.variational_mean, variational_covar)
         else:
-            return MultivariateQExponential(self.variational_mean, variational_covar, power=self.power)
+            return self._qep(self.variational_mean, variational_covar)
 
     def initialize_variational_distribution(self, prior_dist):
         self.variational_mean.data.copy_(prior_dist.mean)
