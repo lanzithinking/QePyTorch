@@ -197,8 +197,12 @@ class MultitaskVariationalStrategy(_VariationalStrategy):
         inducing_points: Tensor,
         inducing_values: Tensor,
         variational_inducing_covar: Optional[LinearOperator] = None,
+        diag: bool = True,
         **kwargs,
     ) -> Union[MultitaskMultivariateNormal, MultitaskMultivariateQExponential]:
+        # `diag` (passed by _VariationalStrategy.__call__ since GPyTorch 1.15) is not used: the multitask output keeps
+        # its full covariance; `num_induc` is an option of this method, not of the model
+        num_induc = kwargs.pop('num_induc', None)
         # Compute full prior distribution
         full_inputs = torch.cat([inducing_points, x], dim=-2)
         full_output = self.model.forward(full_inputs, **kwargs) # MultitaskMultivariateNormal or MultitaskMultivariateQExponential
@@ -212,7 +216,8 @@ class MultitaskVariationalStrategy(_VariationalStrategy):
         num_tasks = full_output.num_tasks#.event_shape[-1]
         _interleaved = full_output._interleaved
         # Covariance terms
-        num_induc = kwargs.pop('num_induc', inducing_values.shape[1:].numel())#inducing_points.size(-2))
+        if num_induc is None:
+            num_induc = inducing_values.shape[1:].numel()  # inducing_points.size(-2)
         test_mean = full_output.mean[..., num_induc:, :]
         if _interleaved:
             induc_induc_covar = full_covar[..., :(num_induc*num_tasks), :(num_induc*num_tasks)].add_jitter(self.jitter_val) # interleaved

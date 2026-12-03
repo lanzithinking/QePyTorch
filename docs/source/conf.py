@@ -20,7 +20,10 @@ import sys
 import sphinx_rtd_theme  # noqa
 import warnings
 
-import jaxtyping
+try:  # jaxtyping is no longer a dependency (GPyTorch >= 1.15 dropped it)
+    import jaxtyping
+except ImportError:
+    jaxtyping = None
 
 from docutils import nodes
 from docutils.parsers.rst import roles
@@ -310,7 +313,7 @@ def _process(annotation, config):
         return annotation
 
     # Jaxtyping: shaped tensors or linear operator
-    elif hasattr(annotation, "__module__") and "jaxtyping" == annotation.__module__:
+    elif jaxtyping is not None and hasattr(annotation, "__module__") and "jaxtyping" == annotation.__module__:
         cls_annotation = _convert_internal_and_external_class_to_strings(annotation.array_type)
         shape = " x ".join([_dim_to_str(dim) for dim in annotation.dims])
         return f"{cls_annotation} ({shape})"

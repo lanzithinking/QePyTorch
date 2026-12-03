@@ -6,6 +6,8 @@ from itertools import product
 
 import numpy as np
 import torch
+
+import qpytorch
 from linear_operator import to_linear_operator
 from linear_operator.operators import DenseLinearOperator, DiagLinearOperator, LinearOperator, RootLinearOperator
 from torch.distributions import MultivariateNormal as TMultivariateNormal
@@ -457,6 +459,18 @@ class TestMultivariateQExponential(BaseTestCase, unittest.TestCase):
             self.assertAllClose(emp / qep.rescalor.square(), covmat, rtol=5e-2, atol=5e-2)
             rescaled = qep.sample(torch.Size([200000]), rescale=True)
             self.assertAllClose(rescaled.T.cov(), covmat, rtol=5e-2, atol=5e-2)
+
+    def test_log_prob_fast_computations_off(self):
+        # the log density must not fall back to the Gaussian one when fast log-prob computations are off
+        torch.manual_seed(0)
+        A = torch.randn(4, 4, dtype=torch.double)
+        covar = A @ A.mT + torch.eye(4, dtype=torch.double)
+        value = torch.randn(4, dtype=torch.double)
+        for q in (2.0, 1.0, 0.5):
+            dist = MultivariateQExponential(torch.zeros(4, dtype=torch.double), covar, torch.tensor(q, dtype=torch.double))
+            expected = dist.log_prob(value)
+            with qpytorch.settings.fast_computations(log_prob=False):
+                self.assertAllClose(dist.log_prob(value), expected)
 
 
 if __name__ == "__main__":

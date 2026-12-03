@@ -246,7 +246,9 @@ class LegacyMultivariateQExponential(TMultivariateNormal, Distribution):
         See :py:meth:`torch.distributions.Distribution.log_prob
         <torch.distributions.distribution.Distribution.log_prob>`.
         """
-        if settings.fast_computations.log_prob.off():
+        # the torch.distributions.MultivariateNormal fallback is Gaussian-only: use it only for power == 2
+        # (BoTorch turns fast_computations.log_prob off on import, and QPyTorch shares gpytorch.settings)
+        if settings.fast_computations.log_prob.off() and bool(torch.as_tensor(self.power == 2).all()):
             return super().log_prob(value)
 
         if self._validate_args:

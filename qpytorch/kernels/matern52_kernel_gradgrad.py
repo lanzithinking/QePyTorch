@@ -60,7 +60,9 @@ class Matern52KernelGradGrad(MaternKernel):
 
         # remove nu in case it was set
         kwargs.pop("nu", None)
+        eps = kwargs.pop("eps", 1e-6)  # GPyTorch's Kernel no longer stores eps
         super(Matern52KernelGradGrad, self).__init__(nu=2.5, **kwargs)
+        self.eps = eps
         self._interleaved = kwargs.pop('interleaved', True)
 
     def forward(self, x1, x2, diag=False, **params):
