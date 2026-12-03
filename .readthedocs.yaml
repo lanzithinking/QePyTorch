@@ -13,7 +13,8 @@ build:
     pre_install:  # Lock version of torch at 2.0
       - pip install "numpy<2"  # Numpy 2.0 is not fully supported until PyTorch 2.2
       - pip install torch==2.0+cpu -f https://download.pytorch.org/whl/torch_stable.html
-      - pip install "setuptools<81"  # m2r2 imports pkg_resources, removed in newer setuptools
+    post_install:  # RTD upgrades setuptools during install; m2r2 still imports pkg_resources (removed in setuptools>=81)
+      - pip install "setuptools<81"
     pre_build:
       - python -m setuptools_scm  # Get correct version number
 
