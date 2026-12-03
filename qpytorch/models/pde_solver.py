@@ -34,12 +34,12 @@ class PDESolver(ApproximateQEP):
         return -qep.log_prob(rhs)
     
     def linearize_PDE(self, u0, batch_jacobian=False):
-        """
+        r"""
         Linearize PDE left-hand side by Taylor expansion:
         
         .. math::
         
-            P(\\tilde{u}) \\approx P(\\tilde{u}_0) + \\nabla P(\\tilde{u}_0)(\\tilde{u}-\\tilde{u}_0)
+            P(\tilde{u}) \approx P(\tilde{u}_0) + \nabla P(\tilde{u}_0)(\tilde{u}-\tilde{u}_0)
         
         where :math:`\tilde u_0` is the reference.
         

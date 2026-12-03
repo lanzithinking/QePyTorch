@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Optional, Union
+
 import torch
 from linear_operator.operators import KroneckerProductLinearOperator, RootLinearOperator
 from linear_operator.utils.interpolation import left_interp

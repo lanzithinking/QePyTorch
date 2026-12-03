@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import warnings
 from copy import deepcopy
-from typing import Any
+from typing import Any, Optional, Tuple
 
 import torch
 from linear_operator.operators import LinearOperator, MaskedLinearOperator, ZeroLinearOperator

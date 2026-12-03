@@ -6,7 +6,7 @@ import math
 import warnings
 from abc import ABC, abstractmethod
 from copy import deepcopy
-from typing import Any
+from typing import Any, Optional, Union
 
 import torch
 from torch import Tensor

@@ -17,7 +17,8 @@ class QExponentialPrior(Prior, QExponential):
     r"""
     (Consistent) QExponential Prior
 
-    pdf(x) = 1 / (2^(1+1/q) * Gamma(1+1/q) * sigma) * exp(-0.5*|(x - mu)/sigma|^q)
+    .. math::
+        p(x) = \frac{1}{2^{1+1/q}\,\Gamma(1+1/q)\,\sigma}\exp\left\{-\frac12\left|\frac{x-\mu}{\sigma}\right|^q\right\}
 
     where mu is the location and sigma is the scale (the univariate consistent q-exponential, i.e. exponential power,
     distribution :class:`~qpytorch.distributions.QExponential`). The legacy prior is

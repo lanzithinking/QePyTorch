@@ -127,7 +127,7 @@ class _VariationalDistribution(Module, ABC):
 
     @property
     def mixing_tilt(self) -> dict:
-        r"""The tilt `{"nu": ..., "rho": ...}` of :math:`q(\xi)` (empty unless this is a consistent Q-EP)."""
+        r"""The tilt ``{"nu": ..., "rho": ...}`` of :math:`q(\xi)` (empty unless this is a consistent Q-EP)."""
         if not hasattr(self, "raw_variational_nu"):
             return {}
         return {"nu": self.variational_nu, "rho": self.variational_rho}

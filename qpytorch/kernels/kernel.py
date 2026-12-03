@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Union
+
 import warnings
 from abc import abstractmethod
 from collections.abc import Callable, Iterable

@@ -15,6 +15,7 @@ QPyTorch's documentation
 
    examples/00_Basic_Usage/Introduction_to_QExponential_Process.ipynb
    examples/01_Exact_QEPs/Simple_QEP_Regression.ipynb
+   examples/00_Basic_Usage/Legacy_vs_Consistent_QEPs.ipynb
 
 .. toctree::
    :glob:

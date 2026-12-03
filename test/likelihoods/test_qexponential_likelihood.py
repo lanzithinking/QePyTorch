@@ -170,6 +170,19 @@ class TestDirichletClassificationLikelihood(BaseLikelihoodTestCase, unittest.Tes
             obs_targets, _, _ = lkhd._prepare_targets(obs_noise, dtype=dtype)
             self.assertTrue(torch.allclose(out.variance, 1.0 + obs_targets))
 
+    def test_get_fantasy_likelihood(self):
+        labels = torch.tensor([0, 1, 1, 0, 2])
+        lkhd = QExponentialDirichletClassificationLikelihood(labels, learn_additional_noise=True, power=torch.tensor(POWER))
+        new_labels = torch.tensor([2, 1])
+        fantasy = lkhd.get_fantasy_likelihood(targets=new_labels)
+        self.assertTrue(torch.equal(fantasy.targets, torch.cat([labels, new_labels])))
+        self.assertEqual(fantasy.transformed_targets.shape, torch.Size([3, 7]))
+        self.assertEqual(fantasy.noise_covar.noise.shape, torch.Size([3, 7]))
+        new_noise, new_targets, _ = lkhd._prepare_targets(new_labels, num_classes=3)
+        self.assertTrue(torch.allclose(fantasy.noise_covar.noise[..., 5:], new_noise))
+        self.assertTrue(torch.allclose(fantasy.transformed_targets[..., 5:], new_targets.mT))
+        self.assertTrue(torch.allclose(fantasy.noise_covar.noise[..., :5], lkhd.noise_covar.noise))
+
 
 class TestQExponentialLikelihoodWithMissingObs(BaseLikelihoodTestCase, unittest.TestCase):
     seed = 42; _power = POWER

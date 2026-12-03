@@ -32,7 +32,7 @@ Here we highlight a number of common batch QEP scenarios and how to construct th
    ../03_Multitask_Exact_QEPs/Batch_Uncorrelated_Multioutput_QEP.ipynb
    Simple_Batch_Mode_QEP_Regression.ipynb
 
-.. _Batch Independent Multioutput QEP:
+.. _Batch Uncorrelated Multioutput QEP:
   ../03_Multitask_Exact_QEPs/Batch_Uncorrelated_Multioutput_QEP.ipynb
 
 .. _Batch Mode Regression:

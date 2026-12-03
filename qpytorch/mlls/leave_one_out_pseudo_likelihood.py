@@ -53,8 +53,9 @@ class LeaveOneOutPseudoLikelihood(ExactMarginalLogLikelihood):
         r"""
         Computes the leave one out likelihood given :math:`p(\mathbf f)` and :math:`\mathbf y`
 
-        :param ~gpytorch.distributions.MultivariateNormal (~qpytorch.distributions.MultivariateQExponential) 
-            output: the outputs of the latent function (the :obj:`~gpytorch.models.GP` or :obj:`~qpytorch.models.QEP`)
+        :param function_dist: the outputs of the latent function (the :obj:`~gpytorch.models.GP` or
+            :obj:`~qpytorch.models.QEP`), a :obj:`~gpytorch.distributions.MultivariateNormal` or
+            :obj:`~qpytorch.distributions.MultivariateQExponential`
         :param torch.Tensor target: :math:`\mathbf y` The target values
         :param dict kwargs: Additional arguments to pass to the likelihood's forward function.
         """

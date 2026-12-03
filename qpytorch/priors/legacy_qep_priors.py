@@ -19,10 +19,12 @@ QEP_LAZY_PROPERTIES = ("covariance_matrix",)
 
 
 class LegacyQExponentialPrior(Prior, LegacyQExponential):
-    """
+    r"""
     Legacy QExponential Prior (legacy Q-EP of Li et al., 2023, as in QPyTorch v0.2)
 
-    pdf(x) = q/2 * (2 * pi * sigma^2)^-0.5 * |(x - mu)/sigma|^(q/2-1) * exp(-0.5*|(x - mu)/sigma|^q)
+    .. math::
+        p(x) = \frac q2 (2\pi\sigma^2)^{-\frac12} \left|\frac{x-\mu}{\sigma}\right|^{\frac q2-1}
+        \exp\left\{-\frac12\left|\frac{x-\mu}{\sigma}\right|^q\right\}
 
     where mu is the mean and sigma^2 is the variance.
     """
