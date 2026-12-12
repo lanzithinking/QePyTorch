@@ -233,6 +233,27 @@ class TestTrilNatVariational(Float64Test):
         assert torch.allclose(dout_dmu_ref, dout_dnat1), "mu gradient"
 
 
+class _TiltModel(qpytorch.models.ApproximateQEP):
+    def __init__(self, variational_distribution):
+        inducing_points = torch.linspace(0, 1, variational_distribution.num_inducing_points).unsqueeze(-1)
+        super().__init__(qpytorch.variational.VariationalStrategy(self, inducing_points, variational_distribution))
+
+
+class TestNaturalTiltGrouping(unittest.TestCase):
+    def test_tilt_is_a_hyperparameter(self):
+        # NGD steps by lr * num_data: the tilt of the mixing law must not be among the parameters it updates
+        for cls in (NaturalVariationalDistribution, TrilNaturalVariationalDistribution):
+            model = _TiltModel(cls(10, power=torch.tensor(1.0)))
+            var_names = [n for n, _ in model.named_variational_parameters()]
+            hyper_names = [n for n, _ in model.named_hyperparameters()]
+            self.assertFalse(any("variational_nu" in n or "variational_rho" in n for n in var_names))
+            self.assertEqual(sum("raw_variational_nu" in n or "raw_variational_rho" in n for n in hyper_names), 2)
+            self.assertEqual(len(var_names) + len(hyper_names), len(list(model.parameters())))
+        # the tilt of other variational distributions stays a variational parameter
+        model = _TiltModel(qpytorch.variational.CholeskyVariationalDistribution(10, power=torch.tensor(1.0)))
+        self.assertEqual(sum("raw_variational_nu" in n for n, _ in model.named_variational_parameters()), 1)
+
+
 def jvp(f, x, v):
     "Simulate forward-mode AD using two reverse-mode AD"
     x = tuple(xx.requires_grad_(True) for xx in x)
