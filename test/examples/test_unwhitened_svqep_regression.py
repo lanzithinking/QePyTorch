@@ -82,7 +82,8 @@ class TestSVQEPRegression(BaseTestCase, unittest.TestCase):
         likelihood.eval()
         test_preds = likelihood(model(train_x)).mean.squeeze()
         mean_abs_error = torch.mean(torch.abs(train_y - test_preds) / 2)
-        self.assertLess(mean_abs_error.item(), 0.014)
+        # the unwhitened optimization of a q = 1 model is sensitive to rounding (thread count): MAE 0.004-0.017
+        self.assertLess(mean_abs_error.item(), 0.02)
 
         if distribution_cls is qpytorch.variational.CholeskyVariationalDistribution:
             # finally test fantasization

@@ -4,7 +4,8 @@
 qpytorch.utils
 ===================================
 
-QPyTorch utils are ported from GPyTorch, except the quadrature rules for the consistent q-exponential distributions.
+QPyTorch utils are ported from GPyTorch, except the quadrature rules for the consistent q-exponential distributions
+and the bases and groupings for local mixing.
 
 .. currentmodule:: qpytorch.utils
 .. automodule:: qpytorch.utils
@@ -26,6 +27,12 @@ Nearest Neighbors Utilities
 ---------------------------------
 
 .. automodule:: gpytorch.utils.nearest_neighbors
+   :members:
+
+Local Mixing Utilities
+----------------------------
+
+.. automodule:: qpytorch.utils.local_mixing
    :members:
 
 Quadrature Utilities

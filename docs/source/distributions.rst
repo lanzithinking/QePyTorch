@@ -20,7 +20,8 @@ We implement a custom :obj:`~qpytorch.distributions.MultivariateQExponential` th
 linear algebra operations, which makes this more efficient.
 
 In addition, we implement a :obj:`~qpytorch.distributions.MultitaskMultivariateQExponential` which
-can be used with multi-output Q-exponential process models.
+can be used with multi-output Q-exponential process models, and a
+:obj:`~qpytorch.distributions.LocalQExponential` (local mixing: one mixing variable per group of coordinates).
 
 .. note::
 
@@ -110,6 +111,29 @@ MultitaskMultivariateNormal
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. autoclass:: QExponentialMixing
+   :members:
+
+:hlmod:`sample_qexponential_mixing`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autofunction:: sample_qexponential_mixing
+
+:hlmod:`qexponential_kappa`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autofunction:: qexponential_kappa
+
+:hlmod:`LogMTable`
+~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: LogMTable
+   :members:
+
+
+:hlmod:`LocalQExponential`
+-----------------------------
+
+.. autoclass:: LocalQExponential
    :members:
 
 

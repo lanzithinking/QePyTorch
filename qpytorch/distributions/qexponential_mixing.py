@@ -29,13 +29,33 @@ which are closed under conditioning: if :math:`\mathbf u` has mixing law :math:`
 All quantities are computed in double precision by quadrature in :math:`s=\log\xi` on a sinh-mapped grid that is
 centred at the mode of the (tilted) density and scaled by its curvature, with :math:`\log f_{q/2}` evaluated by the
 Zolotarev integral or the Pollard series. Everything is differentiable (by automatic differentiation) with respect to
-the power :math:`q` and the tilt :math:`(\nu,\rho)`; samples are drawn either exactly (untilted law, the tilted
-Kanter representation) or by inverting the quadrature CDF, which gives implicit reparameterization gradients.
+the power :math:`q` and the tilt :math:`(\nu,\rho)`; samples are drawn either exactly (untilted law) or by inverting the
+quadrature CDF, which gives implicit reparameterization gradients.
+
+Exact draws of the untilted law (:func:`sample_qexponential_mixing`) use one of two representations:
+
+* the tilted Kanter representation (Algorithm 1 of the consistent Q-EP paper), for every :math:`q`: an angle
+  :math:`V\propto A(v)^{-(1/q-1/2)}` on :math:`(0,\pi)` drawn by rejection, :math:`G\sim\Gamma(1/q+1/2,1)` and
+  :math:`\xi=2^{1-2/q}(A(V)/G)^{(2-q)/q}`;
+* for a rational stable index :math:`q/2=m/n` (lowest terms), a product of independent gamma and beta variables
+  without rejection (from the Mellin transform :math:`\mathbb E[\xi^{-s}]` and Gauss's multiplication formula):
+
+  .. math::
+
+      \xi^{-1}=2^{2/q-1}W^{1/m},\qquad W=\frac{n^n}{m^m}\prod_{j=1}^{m-1}B_j\prod_{k=m}^{n-1}G_k,\qquad
+      B_j\sim\mathrm{Beta}\Big(\frac jn+\frac1{2m},\frac jm-\frac jn\Big),\quad
+      G_k\sim\Gamma\Big(\frac kn+\frac1{2m},1\Big).
+
+  For :math:`q=1` this is :math:`\xi^{-1}\sim\mathrm{Exp}` with mean :math:`\kappa_1=8`; for :math:`q=2/3`,
+  :math:`\xi^{-1}=108\,G_{5/6}G_{7/6}`; for :math:`q=1/2`, :math:`\xi^{-1}=2048\,G_{3/4}G_1G_{5/4}`; for
+  :math:`q=4/3`, :math:`\xi^{-1}=\sqrt2\,(\frac{27}4B\,G_{11/12})^{1/2}` with :math:`B\sim\mathrm{Beta}(\frac7{12},
+  \frac16)`. By default the product is used where it is faster than rejection (:math:`q=1,2/3,1/2`).
 """
 
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 from numbers import Number
 from typing import Callable, Optional, Tuple, Union
 
@@ -53,6 +73,8 @@ __all__ = [
     "log_qexponential_mixing_density",
     "qexponential_kappa",
     "qexponential_inverse_moment",
+    "sample_qexponential_mixing",
+    "LogMTable",
 ]
 
 _DTYPE = torch.float64
@@ -62,6 +84,7 @@ _NUM_NODES = 192  # quadrature nodes per tilted law
 _TAIL_DROP = 60.0  # the quadrature window keeps the region where the log integrand is above its max minus this
 _S_MAX = 700.0  # largest log xi on any grid (exp(709) overflows in double precision)
 _NEWTON_STEPS = 8
+
 
 def _as_power(power: Union[Tensor, Number]) -> Tensor:
     if hasattr(power, "power") and not isinstance(power, Tensor):  # qpytorch.distributions.Power module
@@ -359,6 +382,37 @@ def _pilot_grid(q: float, device) -> Tuple[Tensor, Tensor, float]:
     return table.s[::step], table.lp[::step], table.s_lo
 
 
+def _batch_last(values: Tensor, batch_shape: torch.Size) -> Tuple[Tensor, torch.Size]:
+    """Values of shape `sample_shape x batch_shape` (or broadcastable to it) -> (`batch_shape x S`, sample_shape)."""
+    nb = len(batch_shape)
+    full = torch.broadcast_shapes(values.shape, batch_shape)
+    sample_shape = full[: len(full) - nb]
+    values = values.expand(full).reshape(sample_shape.numel(), *batch_shape)
+    return values.movedim(0, -1), sample_shape
+
+
+def _batch_first(values: Tensor, sample_shape: torch.Size) -> Tensor:
+    """Inverse of :func:`_batch_last`: `batch_shape x S` -> `sample_shape x batch_shape`."""
+    return values.movedim(-1, 0).reshape(*sample_shape, *values.shape[:-1])
+
+
+_PLACEMENT_LOG_STEP = 0.005
+
+
+def _placement_power(q: Tensor) -> Tensor:
+    """
+    The power used to place quadrature nodes. The placement only locates the bulk of the tilted density (12 widths
+    around its mode), so for a learned power (one that requires a gradient) it uses tables built at q rounded to a
+    relative step of 0.5% (in log q), instead of building a table at every new value of q; the integrand itself is
+    evaluated at the exact q.
+    """
+    q_d = q.detach()
+    if not q.requires_grad or float(q_d) >= 2.0:
+        return q_d
+    q_r = math.exp(round(math.log(float(q_d)) / _PLACEMENT_LOG_STEP) * _PLACEMENT_LOG_STEP)
+    return torch.tensor(min(q_r, 2.0 - 1e-3), dtype=q_d.dtype, device=q_d.device)
+
+
 class _TiltedQuadrature:
     r"""
     Quadrature nodes and weights for a batch of tilted laws :math:`F_q^{(\nu,\rho)}`.
@@ -378,7 +432,7 @@ class _TiltedQuadrature:
         device = nu.device
 
         with torch.no_grad():
-            nodes, log_ds = self._place_nodes(q.detach(), nu_f.detach(), rho_f.detach(), device)
+            nodes, log_ds = self._place_nodes(_placement_power(q), nu_f.detach(), rho_f.detach(), device)
 
         log_p = _log_p(nodes, q)
         log_int = 0.5 * nu_f.unsqueeze(-1) * nodes - 0.5 * rho_f.unsqueeze(-1) * torch.exp(nodes) + log_p + log_ds
@@ -488,50 +542,126 @@ class _TiltedQuadrature:
 
     def icdf(self, u: Tensor) -> Tensor:
         r"""
-        Inverse CDF in :math:`s=\log\xi`. `u` has shape `sample_shape x batch_shape`. Linear interpolation of the
-        quadrature CDF; differentiable in the parameters (implicit reparameterization on the grid).
+        Inverse CDF in :math:`s=\log\xi`. `u` has shape `sample_shape x batch_shape` (or broadcasts to it). Linear
+        interpolation of the quadrature CDF; differentiable in the parameters (implicit reparameterization on the
+        grid). The grid is not copied for each sample: memory is linear in the number of draws.
         """
         cdf = self.cdf_nodes()  # batch x J
-        J = cdf.shape[-1]
-        sample_shape = u.shape[: u.dim() - len(self.batch_shape)]
-        cdf_e = cdf.expand(*sample_shape, *cdf.shape)
-        nodes_e = self.nodes.expand(*sample_shape, *self.nodes.shape)
-        u = u.to(_DTYPE).unsqueeze(-1)
-        j = torch.searchsorted(cdf_e.detach().contiguous(), u.contiguous()).clamp(1, J - 1)
-        c0, c1 = cdf_e.gather(-1, j - 1), cdf_e.gather(-1, j)
-        s0, s1 = nodes_e.gather(-1, j - 1), nodes_e.gather(-1, j)
-        frac = ((u - c0) / (c1 - c0).clamp_min(1e-300)).clamp(0.0, 1.0)
-        return (s0 + frac * (s1 - s0)).squeeze(-1)
+        values, sample_shape = _batch_last(u.to(_DTYPE), self.batch_shape)  # batch x S
+        j = torch.searchsorted(cdf.detach().contiguous(), values.contiguous()).clamp(1, cdf.shape[-1] - 1)
+        c0, c1 = cdf.gather(-1, j - 1), cdf.gather(-1, j)
+        s0, s1 = self.nodes.gather(-1, j - 1), self.nodes.gather(-1, j)
+        frac = ((values - c0) / (c1 - c0).clamp_min(1e-300)).clamp(0.0, 1.0)
+        return _batch_first(s0 + frac * (s1 - s0), sample_shape)
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# exact sampler of the untilted law (tilted Kanter representation)
+# exact samplers of the untilted law (tilted Kanter representation; gamma/beta products for rational q/2)
 # --------------------------------------------------------------------------------------------------------------------
-def _sample_untilted(power: Tensor, shape: torch.Size, device, generator=None) -> Tensor:
+_PRODUCT_MAX_DENOMINATOR = 64
+
+
+def _rational_index(q: float) -> Optional[Tuple[int, int]]:
+    """(m, n) with q / 2 = m / n in lowest terms, n <= 64, if q / 2 is such a fraction (to rounding), else None."""
+    a = Fraction(q / 2.0).limit_denominator(_PRODUCT_MAX_DENOMINATOR)
+    m, n = a.numerator, a.denominator
+    if m <= 0 or m >= n or abs(m / n - q / 2.0) > 1e-12:
+        return None
+    return m, n
+
+
+def _gamma(shape_param: float, n: int, device, generator=None) -> Tensor:
+    if shape_param == 1.0:
+        return torch.empty(n, dtype=_DTYPE, device=device).exponential_(generator=generator)
+    return torch._standard_gamma(torch.full((n,), shape_param, dtype=_DTYPE, device=device), generator=generator)
+
+
+def _log_inv_xi_product(q: float, m: int, n: int, size: int, device, generator=None) -> Tensor:
     r"""
-    Exact draws of :math:`\xi\sim F_q`, :math:`0<q<2` (Algorithm 1 of the consistent Q-EP note):
+    :math:`\log\xi^{-1}` for :math:`q/2=m/n` (lowest terms) from the gamma/beta product of the module docstring:
+    :math:`\mathbb E[\xi^{-s}]=\mathbb E[W^{s/m}]2^{(2/q-1)s}` with the Mellin transform of
+    :math:`W=T^{-m}` a ratio of :math:`n-1` and :math:`m-1` gamma functions (Gauss's multiplication formula),
+    each pair of which is the Mellin transform of a beta variable.
+    """
+    log_w = torch.full((size,), n * math.log(n) - m * math.log(m), dtype=_DTYPE, device=device)
+    for j in range(1, m):  # B_j ~ Beta(c, d - c) = G_c / (G_c + G_{d-c})
+        c, d = j / n + 0.5 / m, j / m + 0.5 / m
+        g1, g2 = _gamma(c, size, device, generator), _gamma(d - c, size, device, generator)
+        log_w = log_w + torch.log(g1) - torch.log(g1 + g2)
+    for k in range(m, n):
+        log_w = log_w + torch.log(_gamma(k / n + 0.5 / m, size, device, generator))
+    return (2.0 / q - 1.0) * math.log(2.0) + log_w / m
+
+
+def _log_inv_xi_kanter(q: float, size: int, device, generator=None) -> Tensor:
+    r"""
+    :math:`\log\xi^{-1}` by the tilted Kanter representation (Algorithm 1 of the consistent Q-EP paper):
     :math:`V\propto A(v)^{-c}` on :math:`(0,\pi)` by rejection, :math:`G\sim\Gamma(1/q+1/2,1)`,
     :math:`\xi=2^{1-2/q}(A(V)/G)^{(2-q)/q}`.
     """
-    q = float(power.detach())
     a, c = q / 2.0, 1.0 / q - 0.5
     a_t = torch.tensor(a, dtype=_DTYPE, device=device)
-    n = int(torch.Size(shape).numel())
     log_A0 = (a / (1.0 - a)) * math.log(a) + math.log(1.0 - a)
     out = []
     got = 0
-    while got < n:
-        m = int(2.2 * (n - got)) + 16
+    while got < size:
+        m = int(2.2 * (size - got)) + 16
         v = torch.rand(m, dtype=_DTYPE, device=device, generator=generator) * math.pi
         w = torch.rand(m, dtype=_DTYPE, device=device, generator=generator)
         logA = _log_kanter_A(v, a_t)
         keep = torch.log(w) <= c * (log_A0 - logA)
         out.append(logA[keep])
         got += int(keep.sum())
-    logA = torch.cat(out)[:n]
-    g = torch._standard_gamma(torch.full((n,), 1.0 / q + 0.5, dtype=_DTYPE, device=device))
-    log_xi = (1.0 - 2.0 / q) * math.log(2.0) + (2.0 - q) / q * (logA - torch.log(g))
-    return torch.exp(log_xi).reshape(shape)
+    logA = torch.cat(out)[:size]
+    g = _gamma(1.0 / q + 0.5, size, device, generator)
+    return -((1.0 - 2.0 / q) * math.log(2.0) + (2.0 - q) / q * (logA - torch.log(g)))
+
+
+# rational indices q/2 = m/n for which the product is faster than rejection (q = 1, 2/3, 1/2)
+_FAST_PRODUCT = {(1, 2), (1, 3), (1, 4)}
+
+
+def sample_qexponential_mixing(
+    power: Union[Tensor, Number],
+    sample_shape: torch.Size = torch.Size(),
+    method: str = "auto",
+    generator: Optional[torch.Generator] = None,
+    device=None,
+) -> Tensor:
+    r"""
+    Exact draws of :math:`\xi\sim F_q` (the untilted mixing law) in double precision.
+
+    :param power: The power :math:`q\in(0,2]`.
+    :param sample_shape: Shape of the draws.
+    :param method: `'kanter'` (rejection, any :math:`q`), `'product'` (gamma/beta product without rejection, for a
+        rational :math:`q/2=m/n` with :math:`n\le 64`; see the module docstring) or `'auto'` (default): the product
+        where it is faster (:math:`q=1,2/3,1/2`), the Kanter sampler otherwise.
+    :param generator: Optional random number generator.
+    :param device: Device of the draws (default: that of `power` if it is a tensor, else the CPU).
+    """
+    q_t = _as_power(power)
+    _check_power(q_t)
+    device = device if device is not None else q_t.device
+    shape = torch.Size(sample_shape)
+    if _is_two(q_t):
+        return torch.ones(shape, dtype=_DTYPE, device=device)
+    q = float(q_t.detach())
+    if method not in ("auto", "kanter", "product"):
+        raise ValueError(f"Unknown sampler {method!r}: use 'auto', 'kanter' or 'product'.")
+    index = _rational_index(q) if method != "kanter" else None
+    if method == "product" and index is None:
+        raise ValueError(f"The product sampler needs a rational q / 2 = m / n with n <= 64 (got q = {q}).")
+    size = shape.numel()
+    if index is not None and (method == "product" or index in _FAST_PRODUCT):
+        log_inv_xi = _log_inv_xi_product(q, *index, size, device, generator)
+    else:
+        log_inv_xi = _log_inv_xi_kanter(q, size, device, generator)
+    return torch.exp(-log_inv_xi).reshape(shape)
+
+
+def _sample_untilted(power: Tensor, shape: torch.Size, device, generator=None) -> Tensor:
+    """Exact draws of xi ~ F_q, 0 < q < 2 (:func:`sample_qexponential_mixing` with `method="auto"`)."""
+    return sample_qexponential_mixing(power, shape, generator=generator, device=device)
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -721,21 +851,18 @@ class QExponentialMixing(Distribution):
         if self.is_degenerate:
             return self._out((value >= 1).to(_DTYPE))
         quad = self.quadrature
-        s = torch.log(value.to(_DTYPE)).unsqueeze(-1)
-        cdf = quad.cdf_nodes()
-        # linear interpolation of the CDF between nodes
-        nodes = quad.nodes
+        cdf, nodes = quad.cdf_nodes(), quad.nodes  # batch x J
+        # linear interpolation of the CDF between nodes (memory linear in the number of values)
+        s, sample_shape = _batch_last(torch.log(value.to(_DTYPE)), self.batch_shape)  # batch x S
         J = nodes.shape[-1]
-        shape = torch.broadcast_shapes(s.shape[:-1], nodes.shape[:-1])
-        nodes_e, cdf_e, s_e = nodes.expand(*shape, J), cdf.expand(*shape, J), s.expand(*shape, 1)
-        j = torch.searchsorted(nodes_e.detach().contiguous(), s_e.detach().contiguous()).clamp(1, J - 1)
-        s0, s1 = nodes_e.gather(-1, j - 1), nodes_e.gather(-1, j)
-        c0, c1 = cdf_e.gather(-1, j - 1), cdf_e.gather(-1, j)
-        frac = ((s_e - s0) / (s1 - s0)).clamp(0.0, 1.0)
-        res = (c0 + frac * (c1 - c0)).squeeze(-1)
-        res = torch.where(s_e.squeeze(-1) < nodes_e[..., 0], 0.0, res)
-        res = torch.where(s_e.squeeze(-1) > nodes_e[..., -1], 1.0, res)
-        return self._out(res)
+        j = torch.searchsorted(nodes.detach().contiguous(), s.detach().contiguous()).clamp(1, J - 1)
+        s0, s1 = nodes.gather(-1, j - 1), nodes.gather(-1, j)
+        c0, c1 = cdf.gather(-1, j - 1), cdf.gather(-1, j)
+        frac = ((s - s0) / (s1 - s0)).clamp(0.0, 1.0)
+        res = c0 + frac * (c1 - c0)
+        res = torch.where(s < nodes[..., :1], 0.0, res)
+        res = torch.where(s > nodes[..., -1:], 1.0, res)
+        return self._out(_batch_first(res, sample_shape))
 
     def icdf(self, value: Tensor) -> Tensor:
         if self.is_degenerate:
@@ -810,3 +937,108 @@ def log_M(power: Union[Tensor, Number], nu: Union[Tensor, Number], rho: Union[Te
         return (-0.5 * rho_t).to(dtype)
     _check_power(q)
     return _TiltedQuadrature(q, nu_t, rho_t).log_M.to(dtype)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# tabulated log M for many tilts with one nu (group mixing variables of local priors)
+# --------------------------------------------------------------------------------------------------------------------
+class _TableLogM(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, rho, table):
+        log_m, log_mean = table._lookup(rho.detach())
+        ctx.save_for_backward(log_mean)
+        return log_m
+
+    @staticmethod
+    def backward(ctx, grad):
+        (log_mean,) = ctx.saved_tensors
+        return -0.5 * grad * torch.exp(log_mean), None
+
+
+class LogMTable:
+    r"""
+    :math:`\log M_\nu(\rho)=\log\mathbb E_{F_q}[\xi^{\nu/2}e^{-\rho\xi/2}]` for a fixed power :math:`q` and a
+    fixed :math:`\nu`, tabulated once (by :func:`log_M`) on a uniform grid in :math:`\log\rho` and looked up for any
+    number of :math:`\rho` at the cost of an interpolation. This is what the mixing variables of a local prior
+    need: :math:`G` groups of size :math:`n` give :math:`G` tilts :math:`(n, r_g)` at every step
+    (:class:`~qpytorch.distributions.LocalQExponential`).
+
+    The lookup is a cubic Hermite interpolation in :math:`\log\rho` with the exact slopes
+    :math:`\partial\log M_\nu/\partial\rho=-\mathbb E[\xi\mid\nu,\rho]/2`, and it is differentiable in
+    :math:`\rho` with that derivative. :meth:`mean` gives :math:`\mathbb E[\xi\mid\nu,\rho]=M_{\nu+2}(\rho)/
+    M_\nu(\rho)`, the mean of :math:`F_q^{(\nu,\rho)}` (the weights of EM for a MAP estimate). Values of
+    :math:`\rho` outside :math:`[e^{\text{log\_rho\_min}}, e^{\text{log\_rho\_max}}]` are clamped to the range
+    (for :math:`\nu\ge q+1`, :math:`M_\nu(\rho)\to\infty` as :math:`\rho\to0`). For :math:`q=2`,
+    :math:`\log M_\nu(\rho)=-\rho/2` exactly.
+
+    :param power: The power :math:`q\in(0,2]` (a number; no gradient in :math:`q`).
+    :param nu: The tilt :math:`\nu\ge0` (a number, e.g. the size of a group).
+    :param log_rho_min: Smallest :math:`\log\rho` of the table. (Default: -20.)
+    :param log_rho_max: Largest :math:`\log\rho` of the table. (Default: 60.)
+    :param num: Number of table nodes. (Default: 8001.)
+    :param device: Device of the table. (Default: CPU.)
+    """
+
+    _cache: dict = {}
+
+    def __init__(self, power, nu, log_rho_min: float = -20.0, log_rho_max: float = 60.0, num: int = 8001, device=None):
+        q = float(_as_power(power).detach())
+        _check_power(torch.tensor(q))
+        self.power, self.nu = q, float(nu)
+        self.device = torch.device(device) if device is not None else torch.device("cpu")
+        self.gaussian = abs(q - 2.0) < 1e-12
+        self.lr0, self.num = float(log_rho_min), int(num)
+        self.dlr = (float(log_rho_max) - float(log_rho_min)) / (self.num - 1)
+        if self.gaussian:
+            return
+        key = (round(q, 15), self.nu, self.lr0, float(log_rho_max), self.num, str(self.device))
+        if key not in LogMTable._cache:
+            if len(LogMTable._cache) > 64:
+                LogMTable._cache.clear()
+            lr = torch.linspace(log_rho_min, log_rho_max, self.num, dtype=_DTYPE, device=self.device)
+            rho = lr.exp()
+            with torch.no_grad():
+                lm = torch.cat([log_M(q, self.nu, rho[i : i + 1000]) for i in range(0, self.num, 1000)])
+                lm2 = torch.cat([log_M(q, self.nu + 2.0, rho[i : i + 1000]) for i in range(0, self.num, 1000)])
+            LogMTable._cache[key] = (lm.to(_DTYPE), (lm2 - lm).to(_DTYPE))
+        self.lm, self.lmx = LogMTable._cache[key]  # log M_nu and log E[xi | nu, rho] on the grid
+
+    def _position(self, rho: Tensor) -> Tuple[Tensor, Tensor]:
+        x = (torch.log(rho.to(_DTYPE).clamp_min(1e-300)) - self.lr0) / self.dlr
+        x = x.clamp(0.0, self.num - 1 - 1e-9)
+        i = torch.floor(x).long()
+        return i, x - i
+
+    def _lookup(self, rho: Tensor) -> Tuple[Tensor, Tensor]:
+        """(log M_nu(rho), log E[xi | nu, rho]) by interpolation (no gradient)."""
+        i, t = self._position(rho)
+        lm, lmx = self.lm.to(rho.device), self.lmx.to(rho.device)
+        r0 = torch.exp(self.lr0 + i.to(_DTYPE) * self.dlr)
+        r1 = r0 * math.exp(self.dlr)
+        d0 = -0.5 * r0 * torch.exp(lmx[i]) * self.dlr  # d log M / d log rho at the nodes
+        d1 = -0.5 * r1 * torch.exp(lmx[i + 1]) * self.dlr
+        t2, t3 = t * t, t * t * t
+        log_m = (
+            (2 * t3 - 3 * t2 + 1) * lm[i] + (t3 - 2 * t2 + t) * d0 + (-2 * t3 + 3 * t2) * lm[i + 1] + (t3 - t2) * d1
+        )
+        log_mean = lmx[i] * (1 - t) + lmx[i + 1] * t
+        return log_m.to(rho.dtype), log_mean.to(rho.dtype)
+
+    def log_M(self, rho: Tensor) -> Tensor:
+        r""":math:`\log M_\nu(\rho)` (differentiable in `rho`)."""
+        if self.gaussian:
+            return -0.5 * rho
+        return _TableLogM.apply(rho, self)
+
+    def log_mean(self, rho: Tensor) -> Tensor:
+        r""":math:`\log\mathbb E[\xi\mid\nu,\rho]` (no gradient)."""
+        if self.gaussian:
+            return torch.zeros_like(rho)
+        return self._lookup(rho.detach())[1]
+
+    def mean(self, rho: Tensor) -> Tensor:
+        r""":math:`\mathbb E[\xi\mid\nu,\rho]=M_{\nu+2}(\rho)/M_\nu(\rho)`, the mean of :math:`F_q^{(\nu,\rho)}`."""
+        return torch.exp(self.log_mean(rho))
+
+    def __repr__(self) -> str:
+        return f"LogMTable(power={self.power:.4g}, nu={self.nu:g}, num={self.num})"

@@ -15,6 +15,7 @@ from .qep import QEP
 from .model_list import AbstractModelList, IndependentModelList, UncorrelatedModelList
 from .pyro import PyroGP, PyroQEP
 from .pde_solver import PDESolver
+from .local_qep import LocalQEPLinearModel
 
 # Alternative name for ApproximateGP, ApproximateQEP
 VariationalGP = ApproximateGP
@@ -53,6 +54,7 @@ class PyroVariationalQEP(ApproximateQEP):
         super().__init__(*args, **kwargs)
 
 __all__ = [
+    "LocalQEPLinearModel",
     "AbstractModelList",
     "ApproximateGP",
     "ApproximateQEP",

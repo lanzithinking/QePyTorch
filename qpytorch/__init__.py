@@ -287,6 +287,32 @@ except Exception:  # pragma: no cover
     __version__ = "Unknown"  # pragma: no cover
 
 
+def _check_numpy_torch() -> None:
+    """Warn if NumPy 2 is installed with PyTorch < 2.3, which is built against NumPy 1.x (e.g. on Intel Macs)."""
+    import re
+    import warnings
+
+    try:
+        import numpy
+    except ImportError:  # pragma: no cover
+        return
+
+    def _major_minor(version: str):
+        m = re.match(r"(\d+)\.(\d+)", version)
+        return (int(m.group(1)), int(m.group(2))) if m else None
+
+    np_version, torch_version = _major_minor(numpy.__version__), _major_minor(torch.__version__)
+    if np_version and torch_version and np_version >= (2, 0) and torch_version < (2, 3):
+        warnings.warn(  # pragma: no cover
+            f"PyTorch {torch.__version__} was built against NumPy 1.x and does not support NumPy {numpy.__version__}; "
+            "install 'numpy<2' (PyTorch >= 2.3 supports NumPy 2, but PyTorch stops at 2.2.2 on Intel Macs).",
+            RuntimeWarning,
+        )
+
+
+_check_numpy_torch()
+
+
 __all__ = [
     # Submodules
     "constraints",

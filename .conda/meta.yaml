@@ -27,7 +27,6 @@ requirements:
     - pytorch>=2.0
     - scikit-learn
     - gpytorch>=1.15.2
-    - numpy<2
 
 test:
   imports:

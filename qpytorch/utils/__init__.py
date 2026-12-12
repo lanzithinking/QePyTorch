@@ -8,7 +8,7 @@ from typing import Any
 import linear_operator
 
 from gpytorch.utils import deprecation, errors, generic, grid, interpolation, transforms
-from . import quadrature, warnings
+from . import local_mixing, quadrature, warnings
 from gpytorch.utils.memoize import cached
 from gpytorch.utils.nearest_neighbors import NNUtil
 from gpytorch.utils.sum_interaction_terms import sum_interaction_terms
@@ -20,6 +20,7 @@ __all__ = [
     "generic",
     "grid",
     "interpolation",
+    "local_mixing",
     "quadrature",
     "sum_interaction_terms",
     "transforms",

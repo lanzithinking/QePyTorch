@@ -44,7 +44,11 @@ install_requires = [
     "scipy>=1.6.0",
     "linear_operator>=0.6.1",
     "gpytorch>=1.15.2",
-    "numpy<2",  # avoid incompatibility of torch with numpy 2 (the minimum supporting (numpy 2) version of pytorch is 2.3)
+    # PyTorch < 2.3 is built against NumPy 1.x and fails with NumPy 2 (PyTorch >= 2.3 supports both). The cap is
+    # applied where pip can only install PyTorch <= 2.2.2: Intel Macs (macOS x86_64), for which PyTorch stopped
+    # publishing wheels at 2.2.2. Elsewhere pip installs PyTorch >= 2.3 with any NumPy; an older PyTorch that is
+    # already installed together with NumPy 2 is reported when qpytorch is imported (qpytorch/__init__.py).
+    'numpy<2; sys_platform == "darwin" and platform_machine == "x86_64"',
 ]
 # if recent dev version of PyTorch is installed, no need to install stable
 try:

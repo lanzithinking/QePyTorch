@@ -21,6 +21,8 @@ Q<sup style="font-size: 0.5em;">&#9428;</sup>PyTorch features ...
 
 **New in v0.3: the consistent Q-exponential process.** The q-exponential distributions are now defined as Gaussian scale mixtures $\mathbf u=\boldsymbol\mu+\mathbf L\mathbf z/\sqrt{\xi}$, $\mathbf z\sim\mathcal N(\mathbf 0,\mathbf I)$, whose mixing law $\xi\sim F_q$ depends only on $q\in(0,2]$ and not on the dimension. Their marginals and conditionals stay in the same family, so QEP is a genuine (Kolmogorov-consistent) stochastic process, and all models, likelihoods, priors and variational objects use it. The QEP of v0.2 (Li et al., 2023) remains available for comparison through the `Legacy`-prefixed classes (e.g. `LegacyMultivariateQExponential`, `LegacyQExponentialLikelihood`, `LegacyCholeskyVariationalDistribution`), defined in the `legacy_*` modules. Version 0.3 is synchronized with GPyTorch 1.15.2.
 
+Q<sup style="font-size: 0.5em;">&#9428;</sup>PyTorch is meant as a platform for models built on the consistent QEP. Besides the exact, variational, deep and latent-variable QEP models, it provides the mixing law $F_q$ and its tilts (`QExponentialMixing`: densities, moments, quadrature rules, KL divergences, tables of $\log M_\nu(\rho)$), exact samplers of $\xi\sim F_q$ (rejection-free gamma/beta products for rational $q/2$, e.g. $1/\xi\sim\mathrm{Exp}(\text{mean }8)$ for $q=1$), and **local mixing**: one mixing variable per group of basis coefficients (`LocalQExponential`), with cosine and wavelet bases and groupings in the physical domain (windows, wavelet orientations) and in the spectral domain (frequency bands, scales) (`qpytorch.utils.local_mixing`), and linear models fitted by MAP, variational Bayes or Gibbs sampling (`LocalQEPLinearModel`).
+
 
 ## Tutorials, Examples, and Documentation
 
@@ -31,7 +33,8 @@ See [**documentation**](https://qepytorch.readthedocs.io/en/stable/) on how to c
 **Requirements**:
 - Python >= 3.10
 - PyTorch >= 2.0
-- GPyTorch >= 1.14
+- GPyTorch >= 1.15.2
+- NumPy < 2 with PyTorch < 2.3 (e.g. on Intel Macs, where PyTorch stops at 2.2.2); NumPy 2 works with PyTorch >= 2.3
 
 #### Stable Version
 

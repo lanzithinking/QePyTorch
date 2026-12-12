@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+
+r"""
+Linear-Gaussian models with a local consistent Q-EP prior on basis coefficients: MAP (EM), variational Bayes and
+Gibbs sampling.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from typing import Callable, Optional, Union
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from ..distributions import LocalQExponential, QExponentialMixing
+
+__all__ = ["LocalQEPLinearModel"]
+
+
+class LocalQEPLinearModel:
+    r"""
+    A linear model with Gaussian noise and a local consistent Q-EP prior
+    (:class:`~qpytorch.distributions.LocalQExponential`) on the coefficients :math:`\mathbf w\in\mathbb R^L`:
+
+    .. math::
+
+        \mathbf y=\mathbf H\mathbf w+\boldsymbol\epsilon,\quad \boldsymbol\epsilon\sim\mathcal N(\mathbf 0,\sigma^2
+        \mathbf I_m),\qquad w_j=d_j^{1/2}u_j,\quad \mathbf u_g\mid\xi_g\sim\mathcal N(\mathbf 0,s\mathbf I_{n_g}/
+        \xi_g),\ \xi_g\overset{iid}\sim F_q .
+
+    :math:`\mathbf H` maps the coefficients to the data (a design matrix, or a forward operator times a basis, as in
+    linear inverse problems), :math:`d_j` are prior variances (e.g. :meth:`~qpytorch.utils.local_mixing.WaveletFrame.
+    variances` of a Matern spectrum) and the groups :math:`g` share mixing variables
+    (:mod:`qpytorch.utils.local_mixing`). One group with the cosine basis and :math:`d=\lambda` is the consistent
+    Q-EP with the Matern kernel; :math:`q=2` is the Gaussian prior. Given :math:`\boldsymbol\xi` everything is
+    Gaussian, and the conditional laws of the mixing variables are tilted, :math:`\xi_g\mid\mathbf u\sim
+    F_q^{(n_g,r_g)}`, :math:`r_g=|\mathbf u_g|^2/s`. Three inference methods use this:
+
+    * :meth:`map`: the mode of the marginal posterior of :math:`\mathbf u` (:math:`\boldsymbol\xi` integrated out) by
+      EM, a sequence of weighted ridge regressions with weights
+      :math:`\mathbb E[\xi_g\mid\mathbf u_g]=M_{n_g+2}(r_g)/M_{n_g}(r_g)` (for :math:`q=1` and :math:`n_g=1`, a
+      weighted :math:`\ell_1` fit);
+    * :meth:`vb`: mean-field variational Bayes :math:`q(\mathbf u)\prod_gq(\xi_g)` by coordinate ascent, with
+      :math:`q(\xi_g)=F_q^{(n_g,\bar r_g)}` and an exact evidence lower bound (the log evidence for :math:`q=2`);
+      with `learn=True`, :math:`s` and :math:`\sigma^2` are learned by variational EM;
+    * :meth:`gibbs`: Gibbs sampling of :math:`(\mathbf u,\boldsymbol\xi)`.
+
+    The model is stored by its sufficient statistics :math:`\mathbf H^\top\mathbf H`, :math:`\mathbf H^\top\mathbf y`,
+    :math:`|\mathbf y|^2` and :math:`m`, and every step is a dense `L x L` Cholesky factorization.
+
+    :param gram: :math:`\mathbf H^\top\mathbf H` (`L x L`).
+    :param rhs: :math:`\mathbf H^\top\mathbf y` (`L`).
+    :param yy: :math:`|\mathbf y|^2`.
+    :param num_data: :math:`m`, the number of observations.
+    :param groups: Group label of each coefficient (`L`).
+    :param power: The power :math:`q\in(0,2]`.
+    :param variances: Prior variances :math:`d_j` (`L`; default 1).
+    :param noise: A fixed noise variance :math:`\sigma^2` (default: learned by :meth:`vb` with `learn=True`, or given to
+        each method).
+    """
+
+    def __init__(
+        self,
+        gram: Tensor,
+        rhs: Tensor,
+        yy: Union[float, Tensor],
+        num_data: int,
+        groups,
+        power: Union[float, Tensor] = 1.0,
+        variances: Optional[Tensor] = None,
+        noise: Optional[float] = None,
+    ):
+        L = rhs.numel()
+        self.dtype, self.device = rhs.dtype, rhs.device
+        self.L, self.m, self.yy = L, int(num_data), float(yy)
+        d = torch.ones(L, dtype=self.dtype, device=self.device) if variances is None else variances.to(rhs)
+        self.variances = d
+        self.sd = d.sqrt()
+        Gu = self.sd[:, None] * gram.to(rhs) * self.sd[None, :]
+        self.Gu = 0.5 * (Gu + Gu.T)
+        self.bu = self.sd * rhs.reshape(-1)
+        self.groups = groups
+        self.power = power
+        self.noise = noise
+        self._unit = LocalQExponential(torch.zeros(L, dtype=self.dtype, device=self.device), 1.0, groups, power)
+        self.gid, self.G, self.sizes = self._unit.gid, self._unit.num_groups, self._unit.group_sizes
+
+    @classmethod
+    def from_data(cls, H: Tensor, y: Tensor, groups, power=1.0, variances=None, noise=None) -> "LocalQEPLinearModel":
+        """The model for data `y` (`m`) and a matrix `H` (`m x L`)."""
+        y = y.reshape(-1)
+        return cls(H.T @ H, H.T @ y, float(y @ y), y.numel(), groups, power, variances, noise)
+
+    # -------------------------------------------------- helpers
+    def prior(self, s: float) -> LocalQExponential:
+        r"""The prior of the whitened coefficients :math:`\mathbf u` with scale :math:`s`."""
+        return LocalQExponential(
+            torch.zeros(self.L, dtype=self.dtype, device=self.device), math.sqrt(s), self.groups, self.power
+        )
+
+    def coefficients(self, u: Tensor) -> Tensor:
+        r""":math:`\mathbf w=d^{1/2}\odot\mathbf u` for `u` (`... x L`)."""
+        return self.sd * u
+
+    def _noise(self, noise):
+        if noise is not None:
+            return float(noise)
+        if self.noise is not None:
+            return float(self.noise)
+        raise ValueError("Give the noise variance (or learn it with vb(..., learn=True)).")
+
+    def _chol(self, prec: Tensor, s2: float) -> Tensor:
+        P = self.Gu / s2
+        P.diagonal().add_(prec)
+        R, info = torch.linalg.cholesky_ex(P)
+        if int(info) != 0:
+            raise RuntimeError("The posterior precision is not positive definite.")
+        return R
+
+    def _quad(self, u: Tensor) -> float:
+        r""":math:`|\mathbf y-\mathbf Hd^{1/2}\mathbf u|^2`."""
+        return self.yy - 2 * float(self.bu @ u) + float(u @ (self.Gu @ u))
+
+    def neg_log_posterior(self, u: Tensor, s: float, noise: Optional[float] = None) -> float:
+        r"""
+        Negative log marginal posterior of :math:`\mathbf u` (:math:`\boldsymbol\xi` integrated out), up to a
+        constant.
+        """
+        s2 = self._noise(noise)
+        prior = self.prior(s)
+        return 0.5 * self._quad(u) / s2 - float(prior.log_M_groups(prior.mahalanobis(u)).sum())
+
+    # -------------------------------------------------- MAP
+    def map(
+        self,
+        s: float,
+        noise: Optional[float] = None,
+        u0: Optional[Tensor] = None,
+        max_iter: int = 500,
+        tol: float = 1e-8,
+        verbose: bool = False,
+    ) -> dict:
+        r"""
+        EM for the mode of the marginal posterior of :math:`\mathbf u` at the prior scale `s` and the noise variance,
+        from `u0` (default: the ridge solution with unit weights). Returns a dict with `u`, the coefficients `w`, the
+        weights :math:`\mathbb E[\xi_g\mid\mathbf u_g]`, the negative log posterior (`nlp`, and its trace), the number
+        of iterations.
+        """
+        s2 = self._noise(noise)
+        prior = self.prior(s)
+        if u0 is None:
+            R = self._chol(torch.full((self.L,), 1.0 / s, dtype=self.dtype, device=self.device), s2)
+            u0 = torch.cholesky_solve((self.bu / s2)[:, None], R)[:, 0]
+        u = u0.clone()
+        nlps, t0, step = [self.neg_log_posterior(u, s, s2)], time.time(), math.inf
+        for it in range(max_iter):
+            W = prior.mixing_weights(u)
+            R = self._chol(prior.expand_groups(W) / s, s2)
+            un = torch.cholesky_solve((self.bu / s2)[:, None], R)[:, 0]
+            step = float((un - u).abs().max() / u.abs().max().clamp_min(1e-300))
+            u = un
+            nlps.append(self.neg_log_posterior(u, s, s2))
+            if verbose and (it < 3 or it % 20 == 0):
+                print(f"map-em {it}: nlp {nlps[-1]:.4f} step {step:.2e} ({time.time() - t0:.1f}s)")  # noqa: T001
+            if step < tol or abs(nlps[-2] - nlps[-1]) < tol * max(1.0, abs(nlps[-1])):
+                break
+        return dict(
+            u=u, w=self.coefficients(u), weights=prior.mixing_weights(u), nlp=nlps[-1], nlp_trace=np.array(nlps),
+            iterations=it + 1, seconds=time.time() - t0,
+        )
+
+    # -------------------------------------------------- VB
+    def vb(
+        self,
+        s: float,
+        noise: Optional[float] = None,
+        learn: bool = False,
+        max_iter: int = 200,
+        tol: float = 1e-3,
+        verbose: bool = False,
+    ) -> dict:
+        r"""
+        Mean-field VB at the prior scale `s` and the noise variance `noise`, or variational EM over them from these
+        values (`learn=True`; the noise variance of the model, if it was given, stays fixed). The ELBO
+
+        .. math::
+
+            \mathbb E_q\log p(\mathbf y\mid\mathbf u)+\mathrm H[q(\mathbf u)]+\sum_g\Big[\log M_{n_g}(\bar r_g)
+            -\frac{n_g}2\log(2\pi s)\Big],\qquad \bar r_g=\mathbb E_q|\mathbf u_g|^2/s,
+
+        is exact (the log evidence for :math:`q=2`). Returns a dict with the mean `m` and the marginal variances `S`
+        of :math:`q(\mathbf u)`, the mean `w` of the coefficients, :math:`\mathbb E_q\xi_g` (`Exi`), `rbar`, the
+        `elbo` (and its trace), `s`, `noise`, the Cholesky factor `R` of the precision of :math:`q(\mathbf u)`.
+        """
+        fixed = self.noise
+        if fixed is not None:
+            s2 = float(fixed)
+        elif noise is not None:
+            s2 = float(noise)
+            fixed = None if learn else s2
+        elif learn:
+            s2 = 0.1 * self.yy / self.m
+        else:
+            raise ValueError("Give the noise variance (or learn it with learn=True).")
+        s = float(s)
+        L = self.L
+        Exi = torch.ones(self.G, dtype=self.dtype, device=self.device)
+        trace, elbo_prev, t0 = [], -math.inf, time.time()
+        for it in range(max_iter):
+            prior = self.prior(s)
+            prec = prior.expand_groups(Exi) / s
+            R = self._chol(prec, s2)
+            m = torch.cholesky_solve((self.bu / s2)[:, None], R)[:, 0]
+            S = torch.cholesky_inverse(R).diagonal().clone()
+            logdetS = -2.0 * float(torch.log(R.diagonal()).sum())
+            Eu2 = prior.group_sum(m * m + S)
+            rbar = Eu2 / s
+            trGS = s2 * (L - float(prec @ S))  # tr(Gu S) from P S = I
+            quad = self._quad(m) + trGS
+            elik = -0.5 * self.m * math.log(2 * math.pi * s2) - 0.5 * quad / s2
+            elbo = (
+                elik + 0.5 * logdetS + 0.5 * L * (1 + math.log(2 * math.pi)) + float(prior.log_M_groups(rbar).sum())
+                - 0.5 * L * math.log(2 * math.pi * s)
+            )
+            trace.append(elbo)
+            if verbose and (it < 3 or it % 10 == 0):
+                print(f"vb {it}: elbo {elbo:.3f} s {s:.4g} noise {s2:.4g} ({time.time() - t0:.1f}s)")  # noqa: T001
+            done = abs(elbo - elbo_prev) < tol
+            elbo_prev = elbo
+            if learn and not done:
+                if fixed is None:
+                    s2 = quad / self.m
+                s = self._update_scale(Eu2, s)
+            Exi = self.prior(s).mixing_weights(r=Eu2 / s)
+            if done:
+                break
+        return dict(
+            m=m, S=S, w=self.coefficients(m), Exi=Exi, rbar=rbar, elbo=elbo, elbo_trace=np.array(trace), s=s,
+            noise=s2, R=R, iterations=it + 1, seconds=time.time() - t0, converged=bool(done),
+        )
+
+    def _update_scale(self, Eu2: Tensor, s: float) -> float:
+        """argmax over s of sum_g log M_{n_g}(Eu2_g / s) - (L/2) log s (golden-section search in log s)."""
+        L = self.L
+        if self._unit.is_gaussian:
+            return float(Eu2.sum()) / L
+        unit = self._unit
+
+        def f(ls):
+            return float(unit.log_M_groups(Eu2 / math.exp(ls)).sum()) - 0.5 * L * ls
+
+        lo, hi = math.log(s) - 6.0, math.log(s) + 6.0
+        g = (math.sqrt(5) - 1) / 2
+        a, b = hi - g * (hi - lo), lo + g * (hi - lo)
+        fa, fb = f(a), f(b)
+        for _ in range(80):
+            if fa > fb:
+                hi, b, fb = b, a, fa
+                a = hi - g * (hi - lo)
+                fa = f(a)
+            else:
+                lo, a, fa = a, b, fb
+                b = lo + g * (hi - lo)
+                fb = f(b)
+            if hi - lo < 1e-9:
+                break
+        return math.exp(0.5 * (lo + hi))
+
+    def vb_samples(self, result: dict, num_samples: int, generator: Optional[torch.Generator] = None) -> Tensor:
+        r"""Draws of the coefficients :math:`\mathbf w` from :math:`q(\mathbf u)` of a :meth:`vb` result (`num x L`)."""
+        eps = torch.randn(self.L, num_samples, generator=generator, dtype=self.dtype, device=self.device)
+        u = result["m"][:, None] + torch.linalg.solve_triangular(result["R"].T, eps, upper=True)
+        return self.coefficients(u.T)
+
+    # -------------------------------------------------- Gibbs
+    def gibbs(
+        self,
+        s: float,
+        noise: Optional[float] = None,
+        num_samples: int = 1000,
+        burn: int = 200,
+        thin: int = 1,
+        u0: Optional[Tensor] = None,
+        on_sample: Optional[Callable[[Tensor], None]] = None,
+        verbose: bool = False,
+    ) -> Optional[Tensor]:
+        r"""
+        Gibbs sampler of :math:`(\mathbf u,\boldsymbol\xi)`: :math:`\xi_g\mid\mathbf u\sim F_q^{(n_g,r_g)}` (inverse CDF
+        on QPyTorch's quadrature grid), then :math:`\mathbf u\mid\boldsymbol\xi,\mathbf y` Gaussian. Returns the kept
+        draws of the coefficients :math:`\mathbf w` (`num_samples x L`), or passes each to `on_sample` (and returns
+        None) to save memory.
+        """
+        s2 = self._noise(noise)
+        prior = self.prior(s)
+        u = self.map(s, s2, max_iter=20)["u"] if u0 is None else u0.clone()
+        kept, t0 = [], time.time()
+        n_iter = burn + num_samples * thin
+        sizes = self.sizes.to(self.dtype)
+        for it in range(n_iter):
+            if prior.is_gaussian:
+                xi = torch.ones(self.G, dtype=self.dtype, device=self.device)
+            else:
+                xi = QExponentialMixing(self.power, nu=sizes, rho=prior.mahalanobis(u)).sample()
+            R = self._chol(prior.expand_groups(xi) / s, s2)
+            eps = torch.randn(self.L, 1, dtype=self.dtype, device=self.device)
+            mean = torch.cholesky_solve((self.bu / s2)[:, None], R)
+            u = (mean + torch.linalg.solve_triangular(R.T, eps, upper=True))[:, 0]
+            if it >= burn and (it - burn) % thin == thin - 1:
+                w = self.coefficients(u)
+                if on_sample is None:
+                    kept.append(w)
+                else:
+                    on_sample(w)
+            if verbose and (it + 1) % max(1, n_iter // 10) == 0:
+                print(f"gibbs {it + 1}/{n_iter} ({time.time() - t0:.1f}s)")  # noqa: T001
+        return torch.stack(kept) if on_sample is None else None

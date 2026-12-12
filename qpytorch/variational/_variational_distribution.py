@@ -32,7 +32,8 @@ class _VariationalDistribution(Module, ABC):
     learned (positive parameters `variational_nu`, `variational_rho`); the tilted family contains the optimal
     :math:`q(\xi)` for Q-EP regression. By default one mixing variable is shared by the batch of the variational
     distribution (marginally identical, uncorrelated latent functions); pass `mixing_batch_shape=batch_shape` for
-    independent mixing variables. The legacy variational distributions
+    independent mixing variables. The tilt starts at :math:`\nu=\rho=M`, the number of inducing values that share
+    a mixing variable (see `nu_init` and `rho_init` of :meth:`_register_qep`). The legacy variational distributions
     (:mod:`qpytorch.variational.legacy_variational_distribution`) give the legacy Q-EP (Li et al., 2023) instead.
 
     :ivar torch.dtype dtype: The dtype of the VariationalDistribution parameters
@@ -51,11 +52,25 @@ class _VariationalDistribution(Module, ABC):
         r"""
         Read the Q-EP options from `kwargs`: `power` (the power :math:`q` of the Q-EP), and for the consistent Q-EP
         `mixing_batch_shape` (shape of the tilt, default `torch.Size([])`: one mixing variable for the batch),
-        `nu_init` and `rho_init` (initial tilt, default 1 and 1). Registers the learnable tilt.
+        `nu_init` and `rho_init` (initial tilt, default :math:`M`, the number of inducing values that share a mixing
+        variable: the number of inducing points times the size of the batch that shares it). Registers the learnable
+        tilt.
+
+        The default initial tilt :math:`\nu=\rho=M` is the law of :math:`\xi` given :math:`M` whitened inducing
+        values at their typical squared distance :math:`M` from the prior mean, so that :math:`\mathbb E_q[\xi^{-1}]`
+        is close to 1 and :math:`q(\mathbf u)` starts close to :math:`\mathcal N(\mathbf m,\mathbf S)`, as the
+        Gaussian variational distribution does. A small tilt such as :math:`(1,1)` (the default of QPyTorch 0.3.dev
+        before this change) gives :math:`\mathbb E_q[\xi^{-1}]\approx6` for :math:`q=1`: heavy-tailed draws of the
+        hidden layers of a deep Q-EP, which the optimizer then switches off (a constant fit).
         """
         mixing_batch_shape = torch.Size(kwargs.pop("mixing_batch_shape", torch.Size([])))
-        nu_init = float(kwargs.pop("nu_init", 1.0))
-        rho_init = float(kwargs.pop("rho_init", 1.0))
+        nu_init = kwargs.pop("nu_init", None)
+        rho_init = kwargs.pop("rho_init", None)
+        # number of inducing values that share one mixing variable
+        batch_size = torch.Size(self.batch_shape).numel()
+        num_shared = self.num_inducing_points * max(1, batch_size // max(1, mixing_batch_shape.numel()))
+        nu_init = float(num_shared if nu_init is None else nu_init)
+        rho_init = float(num_shared if rho_init is None else rho_init)
         if "power" not in kwargs:
             return
         self.power = kwargs.pop("power")

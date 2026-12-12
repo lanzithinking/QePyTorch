@@ -145,6 +145,16 @@ Models for integrating with Pyro
    :members:
 
 
+:hlmod:`Linear Models with Local Mixing`
+---------------------------------------------
+
+:hlmod:`LocalQEPLinearModel`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: qpytorch.models.LocalQEPLinearModel
+   :members:
+
+
 :hlmod:`Q-Exponential Process PDE Solver`
 ---------------------------------------------
 

@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+
+import math
+import unittest
+
+import torch
+
+from qpytorch.models import LocalQEPLinearModel
+from qpytorch.test import BaseTestCase
+
+
+class TestLocalQEPLinearModel(BaseTestCase, unittest.TestCase):
+    seed = 0
+
+    def setUp(self):
+        super().setUp()
+        g = torch.Generator().manual_seed(0)
+        self.m, self.L = 60, 24
+        self.H = torch.randn(self.m, self.L, generator=g, dtype=torch.float64) / math.sqrt(self.m)
+        w = torch.zeros(self.L, dtype=torch.float64)
+        w[[2, 3, 11]] = torch.tensor([3.0, -2.0, 4.0], dtype=torch.float64)
+        self.w = w
+        self.noise = 0.01
+        self.y = self.H @ w + math.sqrt(self.noise) * torch.randn(self.m, generator=g, dtype=torch.float64)
+        self.d = torch.linspace(2.0, 0.5, self.L, dtype=torch.float64)
+
+    def test_gaussian_is_exact(self):
+        # q = 2: q(u) is the exact posterior and the ELBO is the log evidence
+        s = 0.7
+        model = LocalQEPLinearModel.from_data(
+            self.H, self.y, [0] * self.L, power=2.0, variances=self.d, noise=self.noise
+        )
+        res = model.vb(s)
+        K = s * self.H @ torch.diag(self.d) @ self.H.T + self.noise * torch.eye(self.m, dtype=torch.float64)
+        log_ev = torch.distributions.MultivariateNormal(torch.zeros(self.m, dtype=torch.float64), K).log_prob(self.y)
+        self.assertAlmostEqual(res["elbo"], float(log_ev), places=6)
+        w_post = s * torch.diag(self.d) @ self.H.T @ torch.linalg.solve(K, self.y)
+        self.assertAllClose(res["w"], w_post, rtol=1e-6, atol=1e-8)
+        self.assertAllClose(model.map(s)["w"], w_post, rtol=1e-6, atol=1e-8)
+
+    def test_local_map_sparse(self):
+        groups = list(range(self.L))  # one coefficient per group: q = 1 is a weighted l1 fit
+        ridge = LocalQEPLinearModel.from_data(self.H, self.y, groups, power=2.0, noise=self.noise).map(1.0)
+        local = LocalQEPLinearModel.from_data(self.H, self.y, groups, power=1.0, noise=self.noise)
+        fit = local.map(0.1)
+        self.assertLess(float((fit["w"] - self.w).norm()), float((ridge["w"] - self.w).norm()))
+        # EM never increases the negative log posterior
+        self.assertTrue(bool((torch.as_tensor(fit["nlp_trace"]).diff() <= 1e-8).all()))
+        self.assertEqual(fit["weights"].shape, torch.Size([self.L]))
+
+    def test_vb_learn_and_samples(self):
+        groups = [j // 4 for j in range(self.L)]
+        model = LocalQEPLinearModel.from_data(self.H, self.y, groups, power=1.0, variances=self.d)
+        res = model.vb(1.0, noise=0.1, learn=True, max_iter=300, tol=1e-6)
+        self.assertTrue(res["converged"])
+        self.assertTrue(bool((torch.as_tensor(res["elbo_trace"]).diff() >= -1e-6).all()))
+        self.assertLess(abs(math.log(res["noise"] / self.noise)), 1.0)
+        draws = model.vb_samples(res, 4000, generator=torch.Generator().manual_seed(1))
+        self.assertEqual(draws.shape, torch.Size([4000, self.L]))
+        self.assertAllClose(draws.mean(0), res["w"], rtol=0.0, atol=0.05)
+        with self.assertRaises(ValueError):
+            model.vb(1.0)
+
+    def test_gibbs(self):
+        groups = [j // 4 for j in range(self.L)]
+        model = LocalQEPLinearModel.from_data(self.H, self.y, groups, power=1.0, variances=self.d, noise=self.noise)
+        draws = model.gibbs(1.0, num_samples=300, burn=100)
+        self.assertEqual(draws.shape, torch.Size([300, self.L]))
+        self.assertLess(float((draws.mean(0) - self.w).norm() / self.w.norm()), 0.2)
+        kept = []
+        self.assertIsNone(model.gibbs(1.0, num_samples=5, burn=0, on_sample=kept.append))
+        self.assertEqual(len(kept), 5)
+
+
+if __name__ == "__main__":
+    unittest.main()
