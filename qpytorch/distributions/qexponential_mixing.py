@@ -145,6 +145,39 @@ def qexponential_inverse_moment(power: Union[Tensor, Number], s: Union[Tensor, N
     )
 
 
+def _log_inverse_moment(q: Tensor, s: Tensor) -> Tensor:
+    r""":math:`\log\mathbb E_{F_q}[\xi^{-s}]` for :math:`s>-(q+1)/2` (differentiable in :math:`q` and :math:`s`)."""
+    return (
+        (2.0 / q - 1.0) * s * math.log(2.0)
+        + torch.lgamma(1.0 + (2.0 * s + 1.0) / q)
+        + math.lgamma(1.5)
+        - torch.lgamma(s + 1.5)
+        - torch.lgamma(1.0 + 1.0 / q)
+    )
+
+
+def _log_M_at_zero(q: Tensor, nu: Tensor) -> Tensor:
+    r"""
+    :math:`\log M_\nu(0)=\log\mathbb E_{F_q}[\xi^{\nu/2}]` (the boundary :math:`\rho=0`), in closed form: finite for
+    :math:`\nu<q+1` and :math:`+\infty` (a divergent integral) for :math:`\nu\ge q+1`.
+    """
+    q, nu = q.to(_DTYPE), nu.to(_DTYPE)
+    finite = nu < q + 1.0
+    nu_safe = torch.where(finite, nu, torch.zeros_like(nu))
+    val = _log_inverse_moment(q, -0.5 * nu_safe)
+    return torch.where(finite, val, torch.full_like(val, math.inf))
+
+
+def _mean_log_at_zero(q: Tensor, nu: Tensor) -> Tensor:
+    r"""
+    :math:`\mathbb E[\log\xi]` under :math:`F_q^{(\nu,0)}` (:math:`\nu<q+1`): :math:`2\,\partial_\nu\log M_\nu(0)`.
+    """
+    q, nu = q.to(_DTYPE), nu.to(_DTYPE)
+    s = -0.5 * nu  # d/ds log E[xi^{-s}] at s = -nu/2, and E[log xi] = -d/ds
+    d = (2.0 / q - 1.0) * math.log(2.0) + 2.0 / q * torch.digamma(1.0 + (2.0 * s + 1.0) / q) - torch.digamma(s + 1.5)
+    return -d
+
+
 # --------------------------------------------------------------------------------------------------------------------
 # log density of s = log(xi)
 # --------------------------------------------------------------------------------------------------------------------
@@ -334,9 +367,10 @@ class _LogDensityTable:
         self.x0 = math.asinh((s_lo - s_mid) / scale)
         x1 = math.asinh((s_hi - s_mid) / scale)
         self.hx = (x1 - self.x0) / (_NUM_TABLE - 1)
-        x = torch.linspace(self.x0, x1, _NUM_TABLE, dtype=_DTYPE, device=device)
-        s = (s_mid + scale * torch.sinh(x)).requires_grad_(True)
-        with torch.enable_grad():
+        # internal derivatives: also under torch.inference_mode(), with (cached) normal tensors
+        with torch.inference_mode(False), torch.enable_grad():
+            x = torch.linspace(self.x0, x1, _NUM_TABLE, dtype=_DTYPE, device=device)
+            s = (s_mid + scale * torch.sinh(x)).requires_grad_(True)
             lp = log_qexponential_mixing_density(s, torch.tensor(q, dtype=_DTYPE, device=device))
             (dlp,) = torch.autograd.grad(lp.sum(), s)
         self.s = s.detach()
@@ -393,7 +427,7 @@ def _batch_last(values: Tensor, batch_shape: torch.Size) -> Tuple[Tensor, torch.
 
 def _batch_first(values: Tensor, sample_shape: torch.Size) -> Tensor:
     """Inverse of :func:`_batch_last`: `batch_shape x S` -> `sample_shape x batch_shape`."""
-    return values.movedim(-1, 0).reshape(*sample_shape, *values.shape[:-1])
+    return values.movedim(-1, 0).reshape(torch.Size(sample_shape) + values.shape[:-1])
 
 
 _PLACEMENT_LOG_STEP = 0.005
@@ -419,7 +453,8 @@ class _TiltedQuadrature:
 
     :ivar nodes: (... x J) nodes in :math:`s=\log\xi`
     :ivar log_integrand: (... x J) :math:`\nu s/2-\rho e^s/2+\log p(s)+\log\Delta s` (differentiable)
-    :ivar log_M: (...) :math:`\log M_\nu(\rho)` (differentiable)
+    :ivar log_M: (...) :math:`\log M_\nu(\rho)` (differentiable); in closed form on the boundary :math:`\rho=0`
+        (:math:`+\infty` where the integral diverges, :math:`\nu\ge q+1`), where a finite window cannot tell
     """
 
     def __init__(self, power: Tensor, nu: Tensor, rho: Tensor):
@@ -440,7 +475,12 @@ class _TiltedQuadrature:
         self.nodes = nodes.reshape(*batch_shape, -1)
         self.log_ds = log_ds.reshape(*batch_shape, -1)
         self.log_integrand = log_int.reshape(*batch_shape, -1)
-        self.log_M = torch.logsumexp(self.log_integrand, dim=-1)
+        # normalizer of the quadrature weights
+        self._log_Z = torch.logsumexp(self.log_integrand, dim=-1)
+        self.rho_zero = (rho_f.detach() == 0).reshape(batch_shape)
+        self.log_M = self._log_Z
+        if bool(self.rho_zero.any()):
+            self.log_M = torch.where(self.rho_zero, _log_M_at_zero(q, nu.expand(batch_shape)), self._log_Z)
 
     @staticmethod
     def _psi(s: Tensor, q: Tensor, nu: Tensor, rho: Tensor) -> Tensor:
@@ -464,12 +504,13 @@ class _TiltedQuadrature:
         s0 = pilot[j_max].clone()
         curv = torch.full_like(s0, math.nan)
         for _ in range(_NEWTON_STEPS):
-            with torch.enable_grad():
+            # derivatives of psi by autodiff, also under torch.inference_mode() (clones are normal tensors)
+            with torch.inference_mode(False), torch.enable_grad():
                 s_var = s0.clone().requires_grad_(True)
-                val = cls._psi(s_var, q, nu, rho)
+                val = cls._psi(s_var, q.clone(), nu.clone(), rho.clone())
                 (g,) = torch.autograd.grad(val.sum(), s_var, create_graph=True)
                 (h,) = torch.autograd.grad(g.sum(), s_var)
-            g, h = g.detach(), h.detach()
+                g, h = g.detach(), h.detach()
             step = torch.where(h < 0, -g / h, torch.zeros_like(g))
             s_new = (s0 + step).clamp(min=win_lo, max=win_hi)  # do not jump outside the window
             ok = torch.isfinite(s_new)
@@ -496,7 +537,7 @@ class _TiltedQuadrature:
 
     def log_weights(self) -> Tensor:
         """Normalized log quadrature weights of the tilted law (... x J)."""
-        return self.log_integrand - self.log_M.unsqueeze(-1)
+        return self.log_integrand - self._log_Z.unsqueeze(-1)
 
     def expect(self, fn: Callable[[Tensor], Tensor]) -> Tensor:
         """:math:`\\mathbb E[fn(s)]` with :math:`s=\\log\\xi` under the tilted law."""
@@ -720,6 +761,14 @@ class QExponentialMixing(Distribution):
         self.nu, self.rho = nu, rho
         super().__init__(batch_shape=self.nu.shape, validate_args=validate_args)
         self._quad = None
+        if self._validate_args and not _is_two(power):
+            improper = (rho.detach() == 0) & (nu.detach() >= float(power.detach()) + 1.0)
+            if bool(improper.any()):
+                raise ValueError(
+                    "The tilted mixing law F_q^(nu, rho) with rho = 0 is improper for nu >= q + 1 "
+                    f"(power={float(power):.4g}, nu={nu.detach()[improper].flatten()[:3].tolist()}): "
+                    "M_nu(0) = E[xi^(nu/2)] diverges."
+                )
 
     # ---------------------------------------------------------------- helpers
     @property
@@ -775,10 +824,16 @@ class QExponentialMixing(Distribution):
             if k_val < (float(self.power) + 1.0) / 2.0:
                 return self._out(qexponential_inverse_moment(self.power, -k_val).expand(self.batch_shape))
             return self._full(math.inf)
+        quad = self.quadrature
         if not isinstance(k, Tensor) or k.numel() == 1:
             k_val = float(k)
-            return self._out(self.quadrature.log_expect_exp(lambda s: k_val * s).exp())
-        return self._out(torch.exp(log_M(self.power, self.nu + 2.0 * k, self.rho) - self.quadrature.log_M))
+            res = quad.log_expect_exp(lambda s: k_val * s).exp()
+            if bool(quad.rho_zero.any()):  # E[xi^k] = M_{nu+2k}(0) / M_nu(0), infinite for nu + 2k >= q + 1
+                q, nu = self.power.to(_DTYPE), self.nu.to(_DTYPE).expand(self.batch_shape)
+                exact = torch.exp(_log_M_at_zero(q, nu + 2.0 * k_val) - quad.log_M)
+                res = torch.where(quad.rho_zero, exact, res)
+            return self._out(res)
+        return self._out(torch.exp(log_M(self.power, self.nu + 2.0 * k, self.rho) - quad.log_M))
 
     @property
     def mean(self) -> Tensor:
@@ -799,7 +854,12 @@ class QExponentialMixing(Distribution):
         r""":math:`\mathbb E[\log\xi]`."""
         if self.is_degenerate:
             return self._full(0.0)
-        return self._out(self.quadrature.expect(lambda s: s))
+        quad = self.quadrature
+        res = quad.expect(lambda s: s)
+        if bool(quad.rho_zero.any()):
+            exact = _mean_log_at_zero(self.power, self.nu.expand(self.batch_shape))
+            res = torch.where(quad.rho_zero, exact, res)
+        return self._out(res)
 
     def entropy(self) -> Tensor:
         if self.is_degenerate:

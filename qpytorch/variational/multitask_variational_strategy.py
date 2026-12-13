@@ -24,6 +24,7 @@ from ._variational_strategy import _VariationalStrategy
 from .cholesky_variational_distribution import CholeskyVariationalDistribution
 
 from ..distributions import (
+    LegacyMultitaskMultivariateQExponential,
     LegacyMultivariateQExponential,
     MultitaskMultivariateNormal,
     MultitaskMultivariateQExponential,
@@ -206,7 +207,10 @@ class MultitaskVariationalStrategy(_VariationalStrategy):
         # Compute full prior distribution
         full_inputs = torch.cat([inducing_points, x], dim=-2)
         full_output = self.model.forward(full_inputs, **kwargs) # MultitaskMultivariateNormal or MultitaskMultivariateQExponential
-        if not type(full_output) in (MultitaskMultivariateNormal, MultitaskMultivariateQExponential):
+        if not isinstance(
+            full_output,
+            (MultitaskMultivariateNormal, MultitaskMultivariateQExponential, LegacyMultitaskMultivariateQExponential),
+        ):
             raise TypeError(
                 "The type of model forward p(f(X)) is ",
                 full_output.__class__.__name__,

@@ -6,7 +6,8 @@ import torch
 from linear_operator.operators import KroneckerProductLinearOperator, RootLinearOperator, ToeplitzLinearOperator
 
 from qpytorch.distributions import MultitaskMultivariateQExponential
-from qpytorch.likelihoods import MultitaskQExponentialLikelihood
+import qpytorch
+from qpytorch.likelihoods import Likelihood, MultitaskQExponentialLikelihood
 from qpytorch.test import BaseLikelihoodTestCase
 
 POWER = 2.0
@@ -28,6 +29,34 @@ class TestMultitaskQExponentialLikelihood(BaseLikelihoodTestCase, unittest.TestC
 
     def create_likelihood(self):
         return MultitaskQExponentialLikelihood(num_tasks=4, rank=2, power=torch.tensor(POWER))
+
+    def _monte_carlo_reference(self, method, likelihood, target, input, shape):
+        # The Monte Carlo references of the base test case draw independent marginals of the latent functions in
+        # training mode, which drops the cross-task covariance that a rank > 0 task noise depends on: draw the
+        # latent functions jointly (eval mode) instead.
+        likelihood.eval()
+        with qpytorch.settings.num_likelihood_samples(512):
+            reference = getattr(Likelihood, method)(likelihood, target, input)
+        likelihood.train()
+        return reference.reshape(shape)
+
+    def _test_log_marginal(self, batch_shape):
+        likelihood = self.create_likelihood()
+        likelihood.max_plate_nesting += len(batch_shape)
+        input, target = self._create_marginal_input(batch_shape), self._create_targets(batch_shape)
+        output = likelihood.log_marginal(target, input)
+        self.assertEqual(output.shape, batch_shape + torch.Size([5]))
+        reference = self._monte_carlo_reference("log_marginal", likelihood, target, input, output.shape)
+        self.assertAllClose(output, reference, rtol=0.25)
+
+    def _test_log_prob(self, batch_shape):
+        likelihood = self.create_likelihood()
+        likelihood.max_plate_nesting += len(batch_shape)
+        input, target = self._create_marginal_input(batch_shape), self._create_targets(batch_shape)
+        output = likelihood.expected_log_prob(target, input)
+        self.assertEqual(output.shape, batch_shape + torch.Size([5]))
+        reference = self._monte_carlo_reference("expected_log_prob", likelihood, target, input, output.shape)
+        self.assertAllClose(output, reference, rtol=0.25)
 
     def test_marginal_variance(self):
         likelihood = MultitaskQExponentialLikelihood(num_tasks=4, rank=0, has_global_noise=False, power=torch.tensor(POWER))

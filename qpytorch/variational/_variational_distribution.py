@@ -13,6 +13,7 @@ from gpytorch.utils.warnings import OldVersionWarning
 
 from ..constraints import Positive
 from ..distributions import Distribution, LegacyMultivariateQExponential, MultivariateNormal, MultivariateQExponential
+from ..distributions.qexponential_mixing import _as_power
 from ..module import Module
 
 
@@ -73,9 +74,24 @@ class _VariationalDistribution(Module, ABC):
         rho_init = float(num_shared if rho_init is None else rho_init)
         if "power" not in kwargs:
             return
-        self.power = kwargs.pop("power")
-        if self._legacy or float(torch.as_tensor(self.power)) == 2.0:  # no mixing variable for q = 2
+        self.power = kwargs.pop("power")  # a number, a tensor or a (learnable) qpytorch.distributions.Power module
+        learnable = isinstance(self.power, torch.nn.Module) or (
+            torch.is_tensor(self.power) and self.power.requires_grad
+        )
+        if self._legacy:
             return
+        if not learnable and float(_as_power(self.power).detach()) == 2.0:  # no mixing variable for a fixed q = 2
+            return
+        if isinstance(self.power, torch.nn.Module):
+            constraint = getattr(self.power, "raw_power_constraint", None)
+            upper = getattr(constraint, "upper_bound", None)
+            if upper is None or float(torch.as_tensor(upper).max()) > 2.0:
+                warnings.warn(
+                    "The learnable power of a consistent Q-EP must stay in (0, 2], but its constraint "
+                    f"({constraint}) allows larger values; use "
+                    "qpytorch.distributions.Power(power_constraint=qpytorch.constraints.Interval(0, 2)).",
+                    UserWarning,
+                )
         log_tilt = Positive(transform=torch.exp, inv_transform=torch.log)
         self.register_parameter(
             name="raw_variational_nu", parameter=torch.nn.Parameter(torch.full(mixing_batch_shape, math.log(nu_init)))

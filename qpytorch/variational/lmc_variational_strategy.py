@@ -170,6 +170,30 @@ class LMCVariationalStrategy(_VariationalStrategy):
     def kl_divergence(self) -> Tensor:
         return super().kl_divergence().sum(dim=self.latent_dim)
 
+    @staticmethod
+    def _shared_mixing_kwargs(latent_dist: MultivariateQExponential, latent_dim: int) -> dict:
+        r"""
+        The mixing law of the outputs of a consistent Q-EP LMC: the latent functions must share one mixing variable
+        (their linear combinations are then a Q-EP with that mixing law), so the tilt :math:`(\nu,\rho)` must not
+        have the latent dimension (`latent_dim`, an index into the batch shape of `latent_dist`); it is removed.
+        """
+        kwargs = dict(latent_dist.mixing_kwargs)
+        nu, rho = latent_dist.nu, latent_dist.rho
+        if nu.dim() == 0:
+            return kwargs
+        axis = latent_dim - (len(latent_dist.batch_shape) - nu.dim())  # the tilt broadcasts from the right
+        if axis < 0:
+            return kwargs
+        if nu.size(axis) > 1 or rho.size(axis) > 1:
+            raise ValueError(
+                "LMCVariationalStrategy with a consistent Q-EP needs one mixing variable shared by the latent "
+                "functions (linear combinations of latent Q-EPs with independent mixing variables are not a Q-EP), "
+                "but the variational distribution has one per latent function (its mixing_batch_shape includes the "
+                "latent dimension). Use the default mixing_batch_shape=torch.Size([]) (or a legacy Q-EP)."
+            )
+        kwargs["nu"], kwargs["rho"] = nu.squeeze(axis), rho.squeeze(axis)
+        return kwargs
+
     def __call__(
         self,
         x: Tensor,
@@ -242,7 +266,9 @@ class LMCVariationalStrategy(_VariationalStrategy):
             else:
                 # consistent Q-EP: the latent functions share one mixing variable, so their linear combinations are
                 # a (multitask) Q-EP with the same mixing law
-                function_dist = MultitaskMultivariateQExponential(mean, covar, **latent_dist.mixing_kwargs)
+                function_dist = MultitaskMultivariateQExponential(
+                    mean, covar, **self._shared_mixing_kwargs(latent_dist, latent_dim)
+                )
 
         else:
             # Each data point will get a single output corresponding to a single task
@@ -260,6 +286,10 @@ class LMCVariationalStrategy(_VariationalStrategy):
             covar = covar.add_jitter(self.jitter_val)
 
             # Done!
-            function_dist = latent_dist.__class__(mean, covar, **_prior_kwargs(latent_dist))
+            if isinstance(latent_dist, MultivariateQExponential):
+                mixing_kwargs = self._shared_mixing_kwargs(latent_dist, latent_dim)
+            else:
+                mixing_kwargs = _prior_kwargs(latent_dist)
+            function_dist = latent_dist.__class__(mean, covar, **mixing_kwargs)
 
         return function_dist

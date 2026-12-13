@@ -27,7 +27,7 @@ from ..means import Mean
 from ..models import ApproximateGP, ApproximateQEP, ExactGP, ExactQEP
 from ..models.exact_prediction_strategies import DefaultPredictionStrategy
 from ..module import Module
-from gpytorch.utils.memoize import add_to_cache, cached, clear_cache_hook
+from gpytorch.utils.memoize import cached, clear_cache_hook
 from . import _VariationalDistribution
 
 
@@ -312,26 +312,38 @@ class _VariationalStrategy(Module, ABC):
             inducing_exact_model.eval()
             _ = inducing_exact_model(faked_points)
 
-            # then we overwrite the likelihood to take into account the multivariate normal term
+            # then we replace the covariance of the (pseudo) targets by the pseudo-point covariance: every solve of the
+            # prediction strategy (mean, covariance, tilt; also of its fantasy strategies) uses it
             pred_strat = inducing_exact_model.prediction_strategy
-            pred_strat._memoize_cache = {}
             with torch.no_grad():
                 updated_lik_train_train_covar = pred_strat.train_prior_dist.lazy_covariance_matrix + pseudo_target_covar
-                pred_strat.lik_train_train_covar = updated_lik_train_train_covar
-
-            # do the mean cache because the mean cache doesn't solve against lik_train_train_covar
-            train_mean = inducing_exact_model.mean_module(*inducing_exact_model.train_inputs)
-            train_labels_offset = (inducing_exact_model.prediction_strategy.train_labels - train_mean).unsqueeze(-1)
-            mean_cache = updated_lik_train_train_covar.solve(train_labels_offset).squeeze(-1)
-            mean_cache = _add_cache_hook(mean_cache, inducing_exact_model.prediction_strategy)
-            add_to_cache(pred_strat, "mean_cache", mean_cache)
-            # TODO: check to see if we need to do the covar_cache?
+                pred_strat.replace_train_covar(updated_lik_train_train_covar)
+                pred_strat._tilt_shift = self._pseudo_tilt_shift(pred_strat)
 
             inducing_exact_model.prediction_strategy = pred_strat
         return inducing_exact_model
 
     def pseudo_points(self) -> tuple[Tensor, Tensor]:
         raise NotImplementedError("Each variational strategy must implement its own pseudo points method")
+
+    def _pseudo_tilt_shift(self, pred_strat):
+        r"""
+        Consistent Q-EP: given the mixing variable :math:`\xi`, the pseudo targets reproduce :math:`q(\mathbf u\mid\xi)
+        =\mathcal N(\mathbf m,\mathbf S/\xi)`; the law of :math:`\xi` is the variational :math:`q(\xi)=F_q^{(\nu_q,
+        \rho_q)}`, not the tilt :math:`(\nu_0+M,\rho_0+r)` that exact conditioning on :math:`M` pseudo targets would
+        give. This is the shift of the posterior tilt that turns the latter into the former; after conditioning on
+        :math:`N` new targets with residual :math:`r_{new}` the posterior tilt is :math:`(\nu_q+N,\rho_q+r_{new})`.
+        `None` unless the model is a consistent Q-EP with a learned tilt.
+        """
+        tilt = getattr(self._variational_distribution, "mixing_tilt", {})
+        prior = pred_strat.train_prior_dist
+        if not tilt or not isinstance(prior, MultivariateQExponential) or prior.is_gaussian:
+            return None
+        lik = pred_strat.likelihood(prior, pred_strat.train_inputs)
+        r, n = pred_strat._train_inv_quad(lik, settings.observation_nan_policy.value())
+        base = lik.mixing_kwargs
+        nu_q, rho_q = tilt["nu"].detach(), tilt["rho"].detach()
+        return nu_q - base["nu"] - n, rho_q - base["rho"] - r.clamp_min(0.0)
 
     def get_fantasy_model(
         self,
@@ -418,15 +430,8 @@ class _VariationalStrategy(Module, ABC):
         fantasy_model = inducing_exact_model.get_fantasy_model(inputs, targets, **kwargs)
         fant_pred_strat = fantasy_model.prediction_strategy
 
-        # first we update the lik_train_train_covar
-        # do the mean cache again because the mean cache resets the likelihood forward
-        train_mean = fantasy_model.mean_module(*fantasy_model.train_inputs)
-        train_labels_offset = (fant_pred_strat.train_labels - train_mean).unsqueeze(-1)
-        fantasy_lik_train_root_inv = fant_pred_strat.lik_train_train_covar.root_inv_decomposition()
-        mean_cache = fantasy_lik_train_root_inv.matmul(train_labels_offset).squeeze(-1)
-        mean_cache = _add_cache_hook(mean_cache, fant_pred_strat)
-        add_to_cache(fant_pred_strat, "mean_cache", mean_cache)
-        # TODO: should we update the covar_cache?
+        # the fantasy strategy keeps the pseudo-point covariance (bordered with the new targets), its caches and the
+        # shift of the posterior tilt
 
         fantasy_model.prediction_strategy = fant_pred_strat
         return fantasy_model

@@ -21,6 +21,22 @@ from ..distributions import (
 )
 
 _QEP_DISTS = (MultivariateQExponential, LegacyMultivariateQExponential)
+
+
+def _interleaved(dist):
+    r"""
+    A multitask distribution with a task-major event (`interleaved=False`) reordered to the interleaved event, which
+    exact prediction assumes when it splits the joint event into training and test coordinates and flattens the
+    training targets; any other distribution is returned as is.
+    """
+    if not getattr(dist, "_interleaved", True):
+        from ..distributions.multitask_multivariate_qexponential import task_major_to_interleaved
+        from .exact_prediction_strategies import _prior_kwargs
+
+        num_data, num_tasks = dist.event_shape[-2:]
+        covar = task_major_to_interleaved(dist.lazy_covariance_matrix, num_data, num_tasks)
+        return dist.__class__(dist.mean, covar, interleaved=True, **_prior_kwargs(dist))
+    return dist
 from ..likelihoods import _QExponentialLikelihoodBase
 from ..utils.warnings import QEPInputWarning
 from .exact_prediction_strategies import posterior_mixing_kwargs, prediction_strategy
@@ -241,7 +257,7 @@ class ExactQEP(QEP):
         except KeyError:
             fantasy_kwargs = {}
 
-        full_output = super().__call__(*full_inputs, **kwargs)
+        full_output = _interleaved(super().__call__(*full_inputs, **kwargs))
 
         # Copy model without copying training data or prediction strategy (since we'll overwrite those)
         old_pred_strat = self.prediction_strategy
@@ -363,7 +379,8 @@ class ExactQEP(QEP):
         """
         # No prior_mode context needed: super().__call__() bypasses ExactGP.__call__
         # and goes directly to Module.__call__() -> forward(), which computes the prior.
-        return super().__call__(*train_inputs, **kwargs)
+        # (A task-major multitask prior is reordered to the interleaved event that exact prediction assumes.)
+        return _interleaved(super().__call__(*train_inputs, **kwargs))
 
     def _get_test_prior_mean_and_covariances(
         self,
@@ -412,6 +429,8 @@ class ExactQEP(QEP):
         if settings.debug().on():
             if not isinstance(full_output, _QEP_DISTS):
                 raise RuntimeError("ExactQEP.forward must return a MultivariateQExponential")
+        # the training coordinates must come first in the flattened joint event: interleave a task-major event
+        full_output = _interleaved(full_output)
         joint_mean, joint_covar = full_output.loc, full_output.lazy_covariance_matrix
 
         # Determine the shape of the joint distribution

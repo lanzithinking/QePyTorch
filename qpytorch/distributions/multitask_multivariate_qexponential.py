@@ -14,6 +14,31 @@ from linear_operator.operators import (
 from .multivariate_qexponential import MultivariateQExponential
 
 
+def task_major_to_interleaved(covar, num_data: int, num_tasks: int) -> LinearOperator:
+    r"""
+    The covariance of a multitask distribution with a task-major flattened event (`interleaved=False`: all data of
+    task 1, then task 2, ...) reordered to the interleaved event (all tasks of data point 1, then point 2, ...).
+    Block-diagonal (by task) and Kronecker (task x data) operators keep their structure; any other covariance is
+    permuted densely.
+    """
+    from linear_operator.operators import KroneckerProductLinearOperator
+
+    covar = to_linear_operator(covar)
+    if isinstance(covar, BlockDiagLinearOperator) and covar.num_blocks == num_tasks:
+        return BlockInterleavedLinearOperator(covar.base_linear_op)
+    if (
+        isinstance(covar, KroneckerProductLinearOperator)
+        and len(covar.linear_ops) == 2
+        and covar.linear_ops[0].size(-1) == num_tasks
+        and covar.linear_ops[1].size(-1) == num_data
+    ):
+        return KroneckerProductLinearOperator(covar.linear_ops[1], covar.linear_ops[0])
+    # interleaved position i * t + k holds the task-major entry k * n + i
+    perm = torch.arange(num_data * num_tasks, device=covar.device).view(num_tasks, num_data).t().reshape(-1)
+    dense = covar.to_dense()
+    return to_linear_operator(dense[..., perm, :][..., :, perm])
+
+
 def _tilt_without_dim(qep: MultivariateQExponential, dim: int):
     """The tilt of a batch QEP with the batch dimension `dim` merged into the event (it must not vary along it)."""
     nu, rho = qep.nu, qep.rho
@@ -231,12 +256,21 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
 
     def expand(self, batch_size):
         new_mean = self.mean.expand(torch.Size(batch_size) + self.mean.shape[-2:])
-        new_covar = self._covar.expand(torch.Size(batch_size) + self._covar.shape[-2:])
+        covar = self.lazy_covariance_matrix
+        new_covar = covar.expand(torch.Size(batch_size) + covar.shape[-2:])
         nu, rho = self.nu, self.rho
         if nu.dim() > 0:
             nu, rho = nu.expand(torch.Size(batch_size)), rho.expand(torch.Size(batch_size))
         res = self.__class__(new_mean, new_covar, power=self.power, nu=nu, rho=rho, interleaved=self._interleaved)
         return res
+
+    def to_interleaved(self) -> "MultitaskMultivariateQExponential":
+        r"""The same distribution with an interleaved flattened event (a copy if it is task-major)."""
+        if self._interleaved:
+            return self
+        num_data, num_tasks = self._output_shape[-2:]
+        covar = task_major_to_interleaved(self.lazy_covariance_matrix, num_data, num_tasks)
+        return self.__class__(self.mean, covar, interleaved=True, **self.mixing_kwargs)
 
     def get_base_samples(self, sample_shape=torch.Size(), **kwargs):
         base_samples = super().get_base_samples(sample_shape, **kwargs)
@@ -248,9 +282,8 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
 
     def log_prob(self, value):
         if not self._interleaved:
-            # flip shape of last two dimensions
-            new_shape = value.shape[:-2] + value.shape[:-3:-1]
-            value = value.view(new_shape).transpose(-1, -2).contiguous()
+            # the flattened event is task-major: (n x t) -> (t x n) -> t * n
+            value = value.transpose(-1, -2)
         return super().log_prob(value.reshape(*value.shape[:-2], -1))
 
     @property
@@ -277,7 +310,10 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
                     "of self.mean. Expected ...{} but got {}".format(mean_shape, base_sample_shape)
                 )
             sample_shape = base_samples.shape[: -self.mean.ndimension()]
-            base_samples = base_samples.view(*sample_shape, *self.loc.shape)
+            if not self._interleaved:
+                # the inverse of get_base_samples: the flattened event is task-major
+                base_samples = base_samples.transpose(-1, -2)
+            base_samples = base_samples.reshape(*sample_shape, *mean_shape[:-2], -1)
 
         samples = super().rsample(sample_shape=sample_shape, base_samples=base_samples, **kwargs)
         if not self._interleaved:

@@ -317,14 +317,14 @@ class WaveletFrame:
         return X
 
     def theta_of_w(self, w: Tensor) -> Tensor:
-        """:math:`\theta=\mathbf Tw` for `w` (`... x L`)."""
+        r""":math:`\theta=\mathbf Tw` for `w` (`... x L`)."""
         if self.dim == 1:
             return w @ self.T1.T
         X = self._synthesis2(w.reshape(*w.shape[:-1], self.K, self.K))
         return (self.C @ X @ self.C.T).reshape(*w.shape[:-1], self.L)
 
     def w_of_theta(self, theta: Tensor) -> Tensor:
-        """:math:`w=\mathbf T^\top\theta`."""
+        r""":math:`w=\mathbf T^\top\theta`."""
         if self.dim == 1:
             return theta @ self.T1
         X = self.C.T @ theta.reshape(*theta.shape[:-1], self.K, self.K) @ self.C
@@ -332,7 +332,7 @@ class WaveletFrame:
 
     @property
     def T(self) -> Tensor:
-        """The `L x L` orthogonal matrix :math:`\theta=\mathbf Tw` (built once in 2-D)."""
+        r"""The `L x L` orthogonal matrix :math:`\theta=\mathbf Tw` (built once in 2-D)."""
         if self._T is None:
             L = self.L
             T = torch.empty(L, L, dtype=self.dtype, device=self.device)

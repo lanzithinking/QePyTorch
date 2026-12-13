@@ -23,15 +23,14 @@ if sys.version_info < (REQUIRED_MAJOR, REQUIRED_MINOR):
     sys.exit(error)
 
 
-# Get version
+# Get version: qpytorch/version.py is its single source
 def find_version(*file_paths):
-    try:
-        with io.open(os.path.join(os.path.dirname(__file__), *file_paths), encoding="utf8") as fp:
-            version_file = fp.read()
-        version_match = re.search(r"^__version__ = version = ['\"]([^'\"]*)['\"]", version_file, re.M)
-        return version_match.group(1)
-    except Exception:
-        return None
+    with io.open(os.path.join(os.path.dirname(__file__), *file_paths), encoding="utf8") as fp:
+        version_file = fp.read()
+    version_match = re.search(r"^__version__ = version = ['\"]([^'\"]*)['\"]", version_file, re.M)
+    if version_match is None:
+        raise RuntimeError("Unable to find the version string in " + os.path.join(*file_paths))
+    return version_match.group(1)
 
 
 readme = open("README.md").read()

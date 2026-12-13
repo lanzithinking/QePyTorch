@@ -207,7 +207,8 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
 
     def expand(self, batch_size):
         new_mean = self.mean.expand(torch.Size(batch_size) + self.mean.shape[-2:])
-        new_covar = self._covar.expand(torch.Size(batch_size) + self._covar.shape[-2:])
+        covar = self.lazy_covariance_matrix
+        new_covar = covar.expand(torch.Size(batch_size) + covar.shape[-2:])
         res = self.__class__(new_mean, new_covar, power=self.power, interleaved=self._interleaved)
         return res
 
@@ -221,9 +222,8 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
 
     def log_prob(self, value):
         if not self._interleaved:
-            # flip shape of last two dimensions
-            new_shape = value.shape[:-2] + value.shape[:-3:-1]
-            value = value.view(new_shape).transpose(-1, -2).contiguous()
+            # the flattened event is task-major: (n x t) -> (t x n) -> t * n
+            value = value.transpose(-1, -2)
         return super().log_prob(value.reshape(*value.shape[:-2], -1))
 
     @property
@@ -250,7 +250,10 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
                     "of self.mean. Expected ...{} but got {}".format(mean_shape, base_sample_shape)
                 )
             sample_shape = base_samples.shape[: -self.mean.ndimension()]
-            base_samples = base_samples.view(*sample_shape, *self.loc.shape)
+            if not self._interleaved:
+                # the inverse of get_base_samples: the flattened event is task-major
+                base_samples = base_samples.transpose(-1, -2)
+            base_samples = base_samples.reshape(*sample_shape, *mean_shape[:-2], -1)
 
         samples = super().rsample(sample_shape=sample_shape, base_samples=base_samples, **kwargs)
         if not self._interleaved:

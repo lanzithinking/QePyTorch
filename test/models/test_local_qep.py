@@ -61,6 +61,21 @@ class TestLocalQEPLinearModel(BaseTestCase, unittest.TestCase):
         with self.assertRaises(ValueError):
             model.vb(1.0)
 
+    def test_vb_state_at_iteration_limit(self):
+        # with learn=True the returned scale, noise, q(u), rbar, E[xi] and ELBO belong to one iterate
+        groups = [j // 4 for j in range(self.L)]
+        model = LocalQEPLinearModel.from_data(self.H, self.y, groups, power=1.0, variances=self.d)
+        res = model.vb(1.0, noise=0.1, learn=True, max_iter=3)
+        self.assertFalse(res["converged"])
+        self.assertEqual(res["iterations"], 3)
+        prior = model.prior(res["s"])
+        rbar = prior.group_sum(res["m"] * res["m"] + res["S"]) / res["s"]
+        self.assertAllClose(rbar, res["rbar"])
+        self.assertAllClose(prior.mixing_weights(r=rbar), res["Exi"])
+        self.assertEqual(res["elbo"], float(res["elbo_trace"][-1]))
+        with self.assertRaises(ValueError):
+            model.vb(1.0, noise=0.1, max_iter=0)
+
     def test_gibbs(self):
         groups = [j // 4 for j in range(self.L)]
         model = LocalQEPLinearModel.from_data(self.H, self.y, groups, power=1.0, variances=self.d, noise=self.noise)

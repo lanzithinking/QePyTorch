@@ -280,7 +280,7 @@ def sqrt_inv_matmul(input: Anysor, rhs: Tensor, lhs: Tensor | None = None) -> Te
     return linear_operator.sqrt_inv_matmul(input=input, rhs=rhs, lhs=lhs)
 
 
-# Read version number as written by setuptools_scm
+# Read the version number (qpytorch/version.py)
 try:
     from qpytorch.version import version as __version__
 except Exception:  # pragma: no cover

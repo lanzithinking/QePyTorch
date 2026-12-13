@@ -90,6 +90,44 @@ def _shared_mixing_log_density(
     return res + log_ratio.to(res.dtype)
 
 
+def _row_blocks(covar: Any, num_data: int, num_tasks: int, interleaved: bool = True) -> Tensor:
+    r"""
+    The `num_tasks x num_tasks` blocks of a multitask covariance (`... x nt x nt`, interleaved or task-major event) that
+    belong to the rows (data points) of the event: a tensor of shape `... x n x t x t`.
+    """
+    device = covar.device
+    if interleaved:
+        idx = torch.arange(num_data * num_tasks, device=device).view(num_data, num_tasks)
+    else:
+        idx = torch.arange(num_data * num_tasks, device=device).view(num_tasks, num_data).t()
+    blocks = covar[..., idx.unsqueeze(-1), idx.unsqueeze(-2)]
+    return blocks.to_dense() if isinstance(blocks, LinearOperator) else blocks
+
+
+def _masked_blocks(matrix: Tensor, observed: Optional[Tensor]) -> Tuple[Tensor, Tensor]:
+    r"""
+    Rows of `t x t` blocks restricted to their observed tasks (`observed`, `... x n x t`): the missing rows and columns
+    are replaced by those of the identity, so that solves and log determinants are those of the observed sub-blocks.
+    Returns the blocks and the number of observed tasks of each row.
+    """
+    t = matrix.shape[-1]
+    if observed is None:
+        count = torch.full(matrix.shape[:-2], float(t), dtype=matrix.dtype, device=matrix.device)
+        return matrix, count
+    o = observed.to(matrix.dtype)
+    matrix = matrix * o.unsqueeze(-1) * o.unsqueeze(-2) + torch.diag_embed(1.0 - o)
+    return matrix, o.sum(-1)
+
+
+def _row_observed(target: Tensor, event_shape: torch.Size, nan_policy: str) -> Optional[Tensor]:
+    """The observed entries of a multitask target (`... x n x t`) under the observation NaN policy (or None)."""
+    if nan_policy == "mask":
+        return settings.observation_nan_policy._get_observed(target, event_shape).expand(target.shape)
+    if nan_policy == "fill":
+        return ~torch.isnan(target)
+    return None
+
+
 class _QExponentialLikelihoodBase(Likelihood):
     r"""
     Base class for Q-Exponential likelihoods of the consistent Q-EP, supporting general heteroskedastic noise
@@ -186,7 +224,9 @@ class _QExponentialLikelihoodBase(Likelihood):
         e_xi = e_xi.to(mean.dtype).reshape(*e_xi.shape, *trailing)
         e_log_xi = e_log_xi.to(mean.dtype).reshape(*e_log_xi.shape, *trailing)
 
-        res = noise.log() + math.log(2 * math.pi) - e_log_xi + (e_xi * (target - mean).square() + variance) / noise
+        resid2 = (target - mean).square()
+        fit = torch.where(resid2 == 0, torch.zeros_like(resid2), e_xi * resid2)  # no 0 * inf for E[xi] = inf
+        res = noise.log() + math.log(2 * math.pi) - e_log_xi + (fit + variance) / noise
         res = res.mul(-0.5)
 
         if nan_policy == "fill":
@@ -219,6 +259,8 @@ class _QExponentialLikelihoodBase(Likelihood):
         distribution.
         """
         marginal = self.marginal(function_dist, *params, **kwargs)
+        if len(marginal.event_shape) == 2:
+            return self._multitask_log_marginal(observations, marginal)
         mean, variance = marginal.mean, marginal.variance
         num_event_dim = len(marginal.event_shape)
         missing = None
@@ -237,6 +279,38 @@ class _QExponentialLikelihoodBase(Likelihood):
         return _shared_mixing_log_density(
             observations, mean, variance, _mixing_kwargs(marginal, self.power), num_event_dim - 1, missing
         )
+
+    def _multitask_log_marginal(self, observations: Tensor, marginal: MultivariateQExponential) -> Tensor:
+        r"""
+        Log density of each row of tasks (`... x n`) under the marginal, with the full `t x t` covariance block of the
+        row (latent cross-task covariance and noise) and one mixing variable per row:
+        :math:`-\frac12\log|2\pi\mathbf V_i|+\log M_{\nu+t_i}(\rho+r_i)-\log M_\nu(\rho)` with
+        :math:`r_i=(\mathbf y_i-\mathbf m_i)^\top\mathbf V_i^{-1}(\mathbf y_i-\mathbf m_i)` over the :math:`t_i`
+        observed tasks of the row.
+        """
+        num_data, num_tasks = marginal.event_shape
+        observed = _row_observed(observations, marginal.event_shape, settings.observation_nan_policy.value())
+        blocks = _row_blocks(
+            marginal.lazy_covariance_matrix, num_data, num_tasks, getattr(marginal, "_interleaved", True)
+        )
+        blocks, count = _masked_blocks(blocks, observed)
+        resid = observations - marginal.mean
+        if observed is not None:
+            resid = torch.where(observed, resid, torch.zeros_like(resid))
+        chol = torch.linalg.cholesky(blocks)
+        sol = torch.cholesky_solve(resid.unsqueeze(-1), chol).squeeze(-1)
+        r = (resid * sol).sum(-1)
+        logdet = 2.0 * torch.diagonal(chol, dim1=-2, dim2=-1).log().sum(-1)
+        res = -0.5 * (logdet + count * math.log(2 * math.pi))
+        mixing_kwargs = _mixing_kwargs(marginal, self.power)
+        power = _as_power(mixing_kwargs["power"])
+        if _is_two(power):
+            return res - 0.5 * r
+        nu = torch.as_tensor(mixing_kwargs.get("nu", 0.0), dtype=res.dtype, device=res.device)
+        rho = torch.as_tensor(mixing_kwargs.get("rho", 0.0), dtype=res.dtype, device=res.device)
+        if nu.dim() > 0:
+            nu, rho = nu.unsqueeze(-1), rho.unsqueeze(-1)
+        return res + (log_M(power, nu + count, rho + r) - log_M(power, nu, rho)).to(res.dtype)
 
     def marginal(self, function_dist: MultivariateQExponential, *params: Any, **kwargs: Any) -> MultivariateQExponential:
         mean, covar = function_dist.mean, function_dist.lazy_covariance_matrix

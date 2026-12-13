@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from copy import deepcopy
 from typing import Any, Optional, Tuple, Union
@@ -15,8 +16,6 @@ from linear_operator.operators import (
     KroneckerProductLinearOperator,
     LinearOperator,
     RootLinearOperator,
-    BlockDiagLinearOperator,
-    ZeroLinearOperator
 )
 from torch import Tensor
 
@@ -24,9 +23,19 @@ from ..constraints import GreaterThan, Interval
 from ..distributions import base_distributions, QExponential, MultitaskMultivariateQExponential, Distribution
 from ..lazy import LazyEvaluatedKernelTensor
 from .likelihood import Likelihood
-from .qexponential_likelihood import _QExponentialLikelihoodBase, _mixing_kwargs
+from .. import settings
+from ..distributions import MultivariateQExponential
+from .qexponential_likelihood import (
+    QEPInputWarning as _QEPInputWarning,
+    _QExponentialLikelihoodBase,
+    _masked_blocks,
+    _mixing_kwargs,
+    _row_blocks,
+    _row_observed,
+)
 from ..priors import Prior
 from ..utils.warnings import QEPInputWarning
+from .multitask_gaussian_likelihood import _fixed_multitask_noise_covar
 from .noise_models import FixedNoise, MultitaskHomoskedasticNoise, Noise
 
 
@@ -123,6 +132,54 @@ class _MultitaskQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
             mean, covar, interleaved=function_dist._interleaved, **_mixing_kwargs(function_dist, self.power)
         )
 
+    def expected_log_prob(self, target: Tensor, input: Any, *params: Any, **kwargs: Any) -> Tensor:
+        r"""
+        The expected log-likelihood (see :meth:`~qpytorch.likelihoods.QExponentialLikelihood.expected_log_prob`). With a
+        correlated task noise (:math:`\text{rank}>0`) each row of tasks has a full noise block
+        :math:`\boldsymbol\Sigma`, and
+
+        .. math::
+            \mathbb E_q\big[\log\mathcal N(\mathbf y_i;\mathbf f_i,\boldsymbol\Sigma/\xi)\big]
+            = -\frac12\Big(\log|2\pi\boldsymbol\Sigma| - t\,\mathbb E_q[\log\xi]
+            + \mathbb E_q[\xi]\,(\mathbf y_i-\mathbf m_i)^\top\boldsymbol\Sigma^{-1}(\mathbf y_i-\mathbf m_i)
+            + \operatorname{tr}(\boldsymbol\Sigma^{-1}\mathbf S_{ii})\Big)
+
+        with the `t x t` block :math:`\mathbf S_{ii}` of the covariance of the input (over the observed tasks of the
+        row). Returns one value per row (`... x n`).
+        """
+        if self.rank == 0 or not isinstance(input, MultivariateQExponential) or len(input.event_shape) != 2:
+            return super().expected_log_prob(target, input, *params, **kwargs)
+        num_data, num_tasks = input.event_shape
+        interleaved = getattr(input, "_interleaved", True)
+        observed = _row_observed(target, input.event_shape, settings.observation_nan_policy.value())
+        noise_covar = self._shaped_noise_covar(input.mean.shape, interleaved=interleaved)
+        noise_blocks, count = _masked_blocks(_row_blocks(noise_covar, num_data, num_tasks, interleaved), observed)
+        latent_blocks = _row_blocks(input.lazy_covariance_matrix, num_data, num_tasks, interleaved)
+        resid = target - input.mean
+        if observed is not None:
+            o = observed.to(latent_blocks.dtype)
+            latent_blocks = latent_blocks * o.unsqueeze(-1) * o.unsqueeze(-2)
+            resid = torch.where(observed, resid, torch.zeros_like(resid))
+        chol = torch.linalg.cholesky(noise_blocks)
+        r = (resid * torch.cholesky_solve(resid.unsqueeze(-1), chol).squeeze(-1)).sum(-1)
+        trace = torch.diagonal(torch.cholesky_solve(latent_blocks, chol), dim1=-2, dim2=-1).sum(-1)
+        logdet = 2.0 * torch.diagonal(chol, dim1=-2, dim2=-1).log().sum(-1)
+        mixing = self._input_mixing(input)
+        e_xi, e_log_xi = mixing.mean, mixing.mean_log
+        if not torch.isfinite(e_xi).all():
+            warnings.warn(
+                "E[xi] is infinite for the untilted mixing law with power <= 1, so the expected log-likelihood is "
+                "-inf. Use a variational distribution with a tilted mixing law (rho > 0).",
+                _QEPInputWarning,
+            )
+        e_xi = e_xi.to(r.dtype).reshape(*e_xi.shape, 1)
+        e_log_xi = e_log_xi.to(r.dtype).reshape(*e_log_xi.shape, 1)
+        fit = torch.where(r == 0, torch.zeros_like(r), e_xi * r)
+        res = -0.5 * (logdet + count * (math.log(2 * math.pi) - e_log_xi) + fit + trace)
+        if "reduction" in kwargs:
+            res = getattr(res, kwargs.pop("reduction"))()
+        return res
+
     def _shaped_noise_covar(
         self, shape: torch.Size, add_noise: bool | None = True, interleaved: bool = True, *params: Any, **kwargs: Any
     ) -> LinearOperator:
@@ -162,7 +219,18 @@ class _MultitaskQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
         return covar_kron_lt
 
     def forward(self, function_samples: Tensor, *params: Any, **kwargs: Any) -> QExponential:
-        noise = self._shaped_noise_covar(function_samples.shape, *params, **kwargs).diagonal(dim1=-1, dim2=-2)
+        r"""
+        The law of the observations given the latent functions (`... x n x t`): the noise of each row of tasks is a
+        `t`-dimensional consistent q-exponential variable with the `t x t` task noise covariance (independent
+        univariate q-exponential variables for a diagonal task noise, :math:`\text{rank}=0`).
+        """
+        noise_covar = self._shaped_noise_covar(function_samples.shape, *params, **kwargs)
+        if self.rank > 0:
+            num_data, num_tasks = function_samples.shape[-2:]
+            blocks = _row_blocks(noise_covar, num_data, num_tasks)
+            # (a batch of `t`-dimensional laws, one for each row: its log density is `... x n`)
+            return MultivariateQExponential(function_samples, blocks, power=self.power)
+        noise = noise_covar.diagonal(dim1=-1, dim2=-2)
         noise = noise.reshape(*noise.shape[:-1], *function_samples.shape[-2:])
         return base_distributions.Independent(QExponential(function_samples, noise.sqrt(), self.power), 1)
 
@@ -413,32 +481,28 @@ class MultitaskFixedNoiseQExponentialLikelihood(_MultitaskQExponentialLikelihood
         fantasy_liklihood.noise_covar = FixedNoise(noise=torch.cat([old_noise, new_noise], -1))
         return fantasy_liklihood
 
-    def _shaped_noise_covar(self, base_shape: torch.Size, *params: Any, **kwargs: Any) -> Union[Tensor, LinearOperator]:
-        if len(params) > 0:
-            # we can infer the shape from the params
-            shape = None
-        else:
-            # here shape[:-1] is the batch shape requested, and shape[-1] is `n`, the number of points
-            shape = base_shape[:-2]+base_shape[-2:][::-1]
+    def _shaped_noise_covar(
+        self, base_shape: torch.Size, *params: Any, interleaved: bool = True, **kwargs: Any
+    ) -> Union[Tensor, LinearOperator]:
+        # (a diagonal in the order of the flattened event: interleaved by default, as `forward` and
+        # `expected_log_prob` view its diagonal as `... x n x t`)
+        return _fixed_multitask_noise_covar(self, base_shape, params, kwargs, interleaved, QEPInputWarning)
 
-        res = self.noise_covar(*params, shape=shape, **kwargs)
-
-        if self.second_noise_covar is not None:
-            res = res + self.second_noise_covar(*params, shape=shape, **kwargs)
-        elif isinstance(res, ZeroLinearOperator):
-            warnings.warn(
-                "You have passed data through a FixedNoiseQExponentialLikelihood that did not match the size "
-                "of the fixed noise, *and* you did not specify noise. This is treated as a no-op.",
-                QEPInputWarning,
-            )
-
-        return BlockDiagLinearOperator(res)
-
-    def marginal(self, function_dist: MultitaskMultivariateQExponential, *args: Any, **kwargs: Any) -> MultitaskMultivariateQExponential:
+    def marginal(
+        self, function_dist: MultitaskMultivariateQExponential, *params: Any, **kwargs: Any
+    ) -> MultitaskMultivariateQExponential:
         r"""
-        :return: Analytic marginal :math:`p(\mathbf y)`.
+        :return: Analytic marginal :math:`p(\mathbf y)`: the fixed noise (or a `noise` passed here) added to the
+            covariance in the event order of `function_dist`.
         """
-        return super().marginal(function_dist, *args, **kwargs)
+        mean, covar = function_dist.mean, function_dist.lazy_covariance_matrix
+        if isinstance(covar, LazyEvaluatedKernelTensor):
+            covar = covar.evaluate_kernel()
+        interleaved = function_dist._interleaved
+        noise_covar = self._shaped_noise_covar(mean.shape, *params, interleaved=interleaved, **kwargs)
+        return function_dist.__class__(
+            mean, covar + noise_covar, interleaved=interleaved, **_mixing_kwargs(function_dist, self.power)
+        )
 
 
 class MultitaskQExponentialDirichletClassificationLikelihood(MultitaskFixedNoiseQExponentialLikelihood):
@@ -553,6 +617,6 @@ class MultitaskQExponentialDirichletClassificationLikelihood(MultitaskFixedNoise
         if "targets" in kwargs:
             targets = kwargs.pop("targets")
             dtype = self.transformed_targets.dtype
-            new_noise, _, _ = self._prepare_targets(targets, dtype=dtype)
+            new_noise, _, _ = self._prepare_targets(targets, num_classes=self.num_classes, dtype=dtype)
             kwargs["noise"] = new_noise
         return super().__call__(input, *args, **kwargs)

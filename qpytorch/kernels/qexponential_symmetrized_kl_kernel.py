@@ -76,14 +76,16 @@ def _abs_moment_table(q: float) -> Tuple[Tensor, Tensor]:
     Values and derivatives of :math:`G(u)=g_q(\delta)/(1+\delta^2)^{q/2}` on the grid :math:`u_k=k/N`,
     :math:`\delta=u/(1-u)`, :math:`k=0,\dots,N` (:math:`G\to1` and :math:`G'\to0` as :math:`u\to1`).
     """
-    with torch.enable_grad():  # interior nodes; G(0)=g_q(0)=2/q and G'(0)=0 since g_q is even
+    # interior nodes; G(0)=g_q(0)=2/q and G'(0)=0 since g_q is even (cached normal tensors, also built under
+    # torch.inference_mode())
+    with torch.inference_mode(False), torch.enable_grad():
         u = torch.linspace(0, 1, _TABLE_SIZE + 1, dtype=torch.float64)[1:-1].requires_grad_(True)
         delta = u / (1 - u)
         G = _abs_moment_quadrature(delta, q) / (1 + delta.square()).pow(q / 2)
         (dG,) = torch.autograd.grad(G.sum(), u)
-    one = torch.ones(1, dtype=torch.float64)
-    values = torch.cat([one * (2 / q), G.detach(), one])
-    derivs = torch.cat([0 * one, dG.detach(), 0 * one])
+        one = torch.ones(1, dtype=torch.float64)
+        values = torch.cat([one * (2 / q), G.detach(), one])
+        derivs = torch.cat([0 * one, dG.detach(), 0 * one])
     return values, derivs
 
 

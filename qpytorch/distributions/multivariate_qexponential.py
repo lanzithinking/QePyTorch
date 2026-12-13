@@ -574,6 +574,9 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
         :return: A `*sample_shape x *batch_shape x N` tensor of m.i.u. reparameterized samples.
         """
         covar = self.lazy_covariance_matrix
+        # the mean broadcast to the batch shape (a batch of covariances may share one mean)
+        loc = self.loc
+        loc = loc.expand(*torch.broadcast_shapes(loc.shape[:-1], covar.shape[:-2]), loc.shape[-1])
         if base_samples is None:
             # Create some samples
             sample_shape = torch.Size(sample_shape)
@@ -584,29 +587,29 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
             res = self.zero_mean_qep_samples(
                 covar, num_samples, rescale=rescale, mixing_samples=mixing_samples, **kwargs
             )
-            res = res + self.loc.unsqueeze(0)
-            res = res.view(sample_shape + self.loc.shape)
+            res = res + loc.unsqueeze(0)
+            res = res.view(sample_shape + loc.shape)
 
         else:
             covar_root = covar.root_decomposition().root
 
             # Make sure that the base samples agree with the distribution
             if (
-                self.loc.shape != base_samples.shape[-self.loc.dim() :]
+                loc.shape != base_samples.shape[-loc.dim() :]
                 and covar_root.shape[-1] < base_samples.shape[-1]
             ):
                 raise RuntimeError(
                     "The size of base_samples (minus sample shape dimensions) should agree with the size "
-                    "of self.loc. Expected ...{} but got {}".format(self.loc.shape, base_samples.shape)
+                    "of loc. Expected ...{} but got {}".format(loc.shape, base_samples.shape)
                 )
 
             # Determine what the appropriate sample_shape parameter is
-            sample_shape = base_samples.shape[: base_samples.dim() - self.loc.dim()]
+            sample_shape = base_samples.shape[: base_samples.dim() - loc.dim()]
 
             # Reshape samples to be batch_size x num_dim x num_samples
             # or num_bim x num_samples
-            base_samples = base_samples.view(-1, *self.loc.shape[:-1], covar_root.shape[-1])
-            base_samples = base_samples.permute(*range(1, self.loc.dim() + 1), 0)
+            base_samples = base_samples.view(-1, *loc.shape[:-1], covar_root.shape[-1])
+            base_samples = base_samples.permute(*range(1, loc.dim() + 1), 0)
 
             # Now reparameterize those base samples
             # If necessary, adjust base_samples for rank of root decomposition
@@ -614,11 +617,11 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
                 base_samples = base_samples[..., : covar_root.shape[-1], :]
             elif covar_root.shape[-1] > base_samples.shape[-2]:
                 covar_root = covar_root.transpose(-2, -1)
-            res = covar_root.matmul(base_samples) + self.loc.unsqueeze(-1)
+            res = covar_root.matmul(base_samples) + loc.unsqueeze(-1)
 
             # Permute and reshape new samples to be original size
-            res = res.permute(-1, *range(self.loc.dim())).contiguous()
-            res = res.view(sample_shape + self.loc.shape)
+            res = res.permute(-1, *range(loc.dim())).contiguous()
+            res = res.view(sample_shape + loc.shape)
 
         return res
 
@@ -820,7 +823,7 @@ def kl_qep_qep(p_dist: MultivariateQExponential, q_dist: MultivariateQExponentia
     res = 0.5 * (trace - dim + logdet_q_covar - logdet_p_covar)
     if p_dist.is_gaussian and q_dist.is_gaussian:
         return res + 0.5 * inv_quad
-    if not torch.equal(torch.as_tensor(p_dist.power).detach(), torch.as_tensor(q_dist.power).detach()):
+    if not torch.equal(_as_power(p_dist.power).detach(), _as_power(q_dist.power).detach()):
         raise ValueError("The KL divergence between consistent QEPs with different powers is not supported.")
     from torch.distributions.kl import kl_divergence
 

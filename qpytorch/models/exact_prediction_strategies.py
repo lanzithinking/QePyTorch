@@ -118,7 +118,13 @@ class DefaultPredictionStrategy:
         self.train_labels = train_labels
         self.likelihood = likelihood
         self._last_test_train_covar = None
+        # A shift of the posterior tilt (nu, rho) (consistent Q-EP): set by the online conditioning of a variational
+        # model, whose pseudo targets carry the variational mixing law q(xi) rather than N and r of real data.
+        self._tilt_shift = None
+        self._replaced_train_covar = False
         lik = self.likelihood(train_prior_dist, train_inputs)
+        # The covariance of the training targets. Every solve (mean, covariance, tilt) uses it, so that it can be
+        # replaced (e.g. by the pseudo-point covariance of online variational conditioning).
         self.lik_train_train_covar = lik.lazy_covariance_matrix
 
         if root is not None:
@@ -309,9 +315,37 @@ class DefaultPredictionStrategy:
             root=new_root,
             inv_root=new_covar_cache,
         )
-        add_to_cache(fant_strat, "mean_cache", fant_mean_cache)
+        if self._replaced_train_covar:
+            # the training covariance is not the likelihood's (pseudo targets): keep the bordered covariance of the
+            # old and the fantasy targets
+            fant_lt = new_lt
+            if new_lt.dim() < fant_strat.lik_train_train_covar.dim():  # fantasies at the same points
+                fant_lt = BatchRepeatLinearOperator(new_lt, repeat_shape)
+            add_to_cache(fant_lt, "root_decomposition", RootLinearOperator(new_root))
+            add_to_cache(fant_lt, "root_inv_decomposition", RootLinearOperator(new_covar_cache))
+            fant_strat.replace_train_covar(fant_lt)
+        fant_strat._tilt_shift = self._tilt_shift
+        fant_strat._set_mean_cache(fant_mean_cache)
         add_to_cache(fant_strat, "covar_cache", new_covar_cache.to_dense())
         return fant_strat
+
+    def replace_train_covar(self, train_train_covar: LinearOperator, tilt_shift=None) -> None:
+        r"""
+        Replace the covariance of the training targets (e.g. by the pseudo-point covariance of online variational
+        conditioning) and clear the test caches: the mean, covariance and tilt are then computed against it, also in
+        the fantasy strategies derived from this one. `tilt_shift` is an optional shift :math:`(\Delta\nu,
+        \Delta\rho)` of the posterior tilt of a consistent Q-EP.
+        """
+        self._memoize_cache = {}
+        self.lik_train_train_covar = train_train_covar
+        self._replaced_train_covar = True
+        if tilt_shift is not None:
+            self._tilt_shift = tilt_shift
+
+    def _set_mean_cache(self, mean_cache: Tensor, nan_policy: str | None = None) -> None:
+        r"""Store :attr:`mean_cache` for an observation NaN policy (default: the current one)."""
+        nan_policy = settings.observation_nan_policy.value() if nan_policy is None else nan_policy
+        add_to_cache(self, "mean_cache", mean_cache, nan_policy)
 
     @property
     @cached(name="covar_cache")
@@ -320,6 +354,24 @@ class DefaultPredictionStrategy:
         train_train_covar_inv_root = to_dense(train_train_covar.root_inv_decomposition().root)
         return self._exact_predictive_covar_inv_quad_form_cache(train_train_covar_inv_root, self._last_test_train_covar)
 
+    def _observed_mask(self, nan_policy: str) -> Tensor | None:
+        r"""
+        The training targets that the posterior conditions on, under the observation NaN policy: `None` if every
+        target is observed (or the policy is 'ignore'); under 'mask' a mask (`n`) shared by the batch (a target
+        that is missing in any batch element is left out of every batch element); under 'fill' a mask
+        (`... x n`) for each batch element. The mean, the covariance and the tilt of the posterior all use it.
+        """
+        if nan_policy == "ignore":
+            return None
+        missing = torch.isnan(self.train_labels)
+        if not bool(missing.any()):
+            return None
+        if nan_policy == "mask":
+            return settings.observation_nan_policy._get_observed(
+                self.train_labels, torch.Size((self.train_labels.shape[-1],))
+            )
+        return ~missing
+
     @property
     def mean_cache(self):
         return self._mean_cache(settings.observation_nan_policy.value())
@@ -327,7 +379,9 @@ class DefaultPredictionStrategy:
     @cached(name="mean_cache")
     def _mean_cache(self, nan_policy: str) -> Tensor:
         lik = self.likelihood(self.train_prior_dist, self.train_inputs)
-        train_mean, train_train_covar = lik.loc, lik.lazy_covariance_matrix
+        train_mean, train_train_covar = lik.loc, self.lik_train_train_covar
+        if not isinstance(train_train_covar, LinearOperator):
+            train_train_covar = to_linear_operator(train_train_covar)
 
         train_labels_offset = (self.train_labels - train_mean).unsqueeze(-1)
 
@@ -339,12 +393,13 @@ class DefaultPredictionStrategy:
                 self.train_labels, torch.Size((self.train_labels.shape[-1],))
             )
             mean_cache = torch.full_like(self.train_labels, torch.nan)
-            kernel = MaskedLinearOperator(
-                train_train_covar.evaluate_kernel(),
-                observed.reshape(-1),
-                observed.reshape(-1),
-            )
-            mean_cache[..., observed] = kernel.solve(train_labels_offset[..., observed, :]).squeeze(-1)
+            if bool(observed.any()):  # otherwise nothing is observed: the posterior is the prior
+                kernel = MaskedLinearOperator(
+                    train_train_covar.evaluate_kernel(),
+                    observed.reshape(-1),
+                    observed.reshape(-1),
+                )
+                mean_cache[..., observed] = kernel.solve(train_labels_offset[..., observed, :]).squeeze(-1)
         else:  # 'fill'
             # Fill all rows and columns in the kernel matrix corresponding to the missing observations with 0.
             # Don't touch the corresponding diagonal elements to ensure a unique solution.
@@ -379,8 +434,10 @@ class DefaultPredictionStrategy:
         observed training targets. Uses :attr:`mean_cache` :math:`=\mathbf K^{-1}(\mathbf y-\boldsymbol\mu)`.
         """
         offset = self.train_labels - lik.loc
-        observed = ~torch.isnan(self.train_labels)
-        prod = (settings.observation_nan_policy._fill_tensor(offset) * self.mean_cache).masked_fill(~observed, 0.0)
+        mask = self._observed_mask(nan_policy)
+        observed = ~torch.isnan(self.train_labels) if mask is None else mask.expand_as(self.train_labels)
+        prod = offset * self.mean_cache
+        prod = torch.where(observed, prod, torch.zeros_like(prod))
         return prod.sum(-1), observed.sum(-1).to(prod.dtype)
 
     @property
@@ -412,6 +469,9 @@ class DefaultPredictionStrategy:
             r = r.detach()
         kwargs["nu"] = kwargs["nu"] + n
         kwargs["rho"] = kwargs["rho"] + r.clamp_min(0.0)
+        if self._tilt_shift is not None:
+            kwargs["nu"] = kwargs["nu"] + self._tilt_shift[0]
+            kwargs["rho"] = (kwargs["rho"] + self._tilt_shift[1]).clamp_min(0.0)
         return kwargs
 
     @property
@@ -491,6 +551,8 @@ class DefaultPredictionStrategy:
         elif nan_policy == "mask":
             # Restrict train dimension to observed values
             observed = settings.observation_nan_policy._get_observed(mean_cache, torch.Size((mean_cache.shape[-1],)))
+            if not bool(observed.any()):  # nothing observed: the prior mean
+                return test_mean.expand(*torch.broadcast_shapes(test_mean.shape[:-1], mean_cache.shape[:-1]), -1)
             full_mask = torch.ones(test_mean.shape[-1], dtype=torch.bool, device=test_mean.device)
             test_train_covar = MaskedLinearOperator(
                 to_linear_operator(test_train_covar), full_mask, observed.reshape(-1)
@@ -522,13 +584,15 @@ class DefaultPredictionStrategy:
         if settings.skip_posterior_variances.on():
             return ZeroLinearOperator(*test_test_covar.size())
 
+        nan_policy = settings.observation_nan_policy.value()
+        observed = self._observed_mask(nan_policy)
+        if observed is not None:
+            return self._masked_predictive_covar(test_test_covar, test_train_covar, observed, nan_policy)
+
         if settings.fast_pred_var.off():
-            dist = self.train_prior_dist.__class__(
-                torch.zeros_like(self.train_prior_dist.mean),
-                self.train_prior_dist.lazy_covariance_matrix,
-                **_prior_kwargs(self.train_prior_dist),
-            )
-            train_train_covar = self.likelihood(dist, self.train_inputs).lazy_covariance_matrix
+            train_train_covar = to_linear_operator(self.lik_train_train_covar)
+            if isinstance(train_train_covar, LazyEvaluatedKernelTensor):
+                train_train_covar = train_train_covar.evaluate_kernel()
             if settings.detach_test_caches.on():
                 train_train_covar = train_train_covar.detach()
 
@@ -571,6 +635,38 @@ class DefaultPredictionStrategy:
                 covar_inv_quad_form_root,
                 covar_inv_quad_form_root.transpose(-1, -2).mul(-1),
             )
+
+    def _masked_predictive_covar(
+        self,
+        test_test_covar: Tensor | LinearOperator,
+        test_train_covar: Tensor | LinearOperator,
+        observed: Tensor,
+        nan_policy: str,
+    ) -> LinearOperator:
+        r"""
+        The predictive covariance conditioned on the observed training targets only (the same targets as
+        :attr:`mean_cache` and the tilt). Missing targets are not used by the fast predictive variances: this is an
+        exact solve against the covariance of the observed targets.
+        """
+        train_train_covar = self.lik_train_train_covar
+        if isinstance(train_train_covar, LazyEvaluatedKernelTensor):
+            train_train_covar = train_train_covar.evaluate_kernel()
+        if settings.detach_test_caches.on():
+            train_train_covar = train_train_covar.detach()
+        test_train = to_dense(test_train_covar)
+        if nan_policy == "mask":
+            if not bool(observed.any()):
+                return to_linear_operator(test_test_covar)
+            kernel = MaskedLinearOperator(to_linear_operator(train_train_covar), observed, observed)
+            test_train = test_train[..., observed]
+        else:  # 'fill': decouple the missing targets (as in the mean cache) and zero their columns
+            mask = observed.to(test_train.dtype)
+            kernel_mask = mask[..., None] * mask[..., None, :]
+            torch.diagonal(kernel_mask, dim1=-2, dim2=-1)[...] = 1
+            kernel = to_linear_operator(to_dense(train_train_covar) * kernel_mask)
+            test_train = test_train * mask[..., None, :]
+        correction = test_train @ kernel.solve(test_train.transpose(-1, -2))
+        return to_linear_operator(to_dense(test_test_covar) - correction)
 
 
 class InterpolatedPredictionStrategy(DefaultPredictionStrategy):

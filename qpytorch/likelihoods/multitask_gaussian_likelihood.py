@@ -15,7 +15,6 @@ from linear_operator.operators import (
     KroneckerProductLinearOperator,
     LinearOperator,
     RootLinearOperator,
-    BlockDiagLinearOperator,
     ZeroLinearOperator
 )
 from torch import Tensor
@@ -28,6 +27,50 @@ from ..likelihoods import _GaussianLikelihoodBase, Likelihood
 from ..priors import Prior
 from ..utils.warnings import GPInputWarning
 from .noise_models import FixedGaussianNoise, MultitaskHomoskedasticNoise, Noise
+
+
+def _fixed_multitask_noise_covar(
+    likelihood: Likelihood,
+    base_shape: torch.Size,
+    params: tuple,
+    kwargs: dict,
+    interleaved: bool = True,
+    warning_category: type = GPInputWarning,
+) -> DiagLinearOperator:
+    r"""
+    The (diagonal) noise covariance of a multitask likelihood with fixed noise, in the order of the flattened event
+    (interleaved or task-major) of a multitask output of shape `base_shape` (`... x n x t`).
+
+    The fixed noise (or a `noise` passed at call time) is either one variance per data point (`... x n`), shared by
+    the tasks, or one per data point and task, given task-major (`... x t x n`, recognized by its second to last
+    dimension being `t`). A learned additional noise (`learn_additional_noise=True`) is added.
+    """
+    num_data, num_tasks = base_shape[-2:]
+    batch_shape = base_shape[:-2]
+    kwargs = {k: v for k, v in kwargs.items() if k not in ("add_noise", "interleaved")}
+    # the fixed noise model compares the number of points of the requested shape with that of the stored noise
+    res = likelihood.noise_covar(*params, shape=torch.Size([*batch_shape, num_data]), **kwargs)
+    noise = None
+    if not isinstance(res, ZeroLinearOperator):
+        noise = res.diagonal(dim1=-1, dim2=-2)
+        if noise.dim() < 2 or noise.shape[-2] != num_tasks:
+            noise = noise.unsqueeze(-2)  # shared by the tasks
+    if likelihood.second_noise_covar is not None:
+        second = likelihood.second_noise_covar(shape=torch.Size([*batch_shape, num_tasks, num_data]))
+        second = second.diagonal(dim1=-1, dim2=-2)
+        noise = second if noise is None else noise + second
+    if noise is None:
+        warnings.warn(
+            f"You have passed data through a {type(likelihood).__name__} that did not match the size "
+            "of the fixed noise, *and* you did not specify noise. This is treated as a no-op.",
+            warning_category,
+        )
+        dtype = getattr(likelihood.noise_covar, "noise").dtype
+        noise = torch.zeros(num_tasks, num_data, dtype=dtype, device=likelihood.noise_covar.noise.device)
+    noise = noise.expand(*torch.broadcast_shapes(noise.shape[:-2], batch_shape), num_tasks, num_data)
+    if interleaved:
+        noise = noise.transpose(-1, -2)
+    return DiagLinearOperator(noise.reshape(*noise.shape[:-2], num_data * num_tasks))
 
 
 class _MultitaskGaussianLikelihoodBase(_GaussianLikelihoodBase):
@@ -405,32 +448,26 @@ class MultitaskFixedNoiseGaussianLikelihood(_MultitaskGaussianLikelihoodBase):
         fantasy_liklihood.noise_covar = FixedGaussianNoise(noise=torch.cat([old_noise, new_noise], -1))
         return fantasy_liklihood
 
-    def _shaped_noise_covar(self, base_shape: torch.Size, *params: Any, **kwargs: Any) -> Union[Tensor, LinearOperator]:
-        if len(params) > 0:
-            # we can infer the shape from the params
-            shape = None
-        else:
-            # here shape[:-1] is the batch shape requested, and shape[-1] is `n`, the number of points
-            shape = base_shape[:-2]+base_shape[-2:][::-1]
+    def _shaped_noise_covar(
+        self, base_shape: torch.Size, *params: Any, interleaved: bool = True, **kwargs: Any
+    ) -> Union[Tensor, LinearOperator]:
+        # (a diagonal in the order of the flattened event: interleaved by default, as `forward` and
+        # `expected_log_prob` view its diagonal as `... x n x t`)
+        return _fixed_multitask_noise_covar(self, base_shape, params, kwargs, interleaved, GPInputWarning)
 
-        res = self.noise_covar(*params, shape=shape, **kwargs)
-
-        if self.second_noise_covar is not None:
-            res = res + self.second_noise_covar(*params, shape=shape, **kwargs)
-        elif isinstance(res, ZeroLinearOperator):
-            warnings.warn(
-                "You have passed data through a FixedNoiseGaussianLikelihood that did not match the size "
-                "of the fixed noise, *and* you did not specify noise. This is treated as a no-op.",
-                GPInputWarning,
-            )
-
-        return BlockDiagLinearOperator(res)
-
-    def marginal(self, function_dist: MultitaskMultivariateNormal, *args: Any, **kwargs: Any) -> MultitaskMultivariateNormal:
+    def marginal(
+        self, function_dist: MultitaskMultivariateNormal, *params: Any, **kwargs: Any
+    ) -> MultitaskMultivariateNormal:
         r"""
-        :return: Analytic marginal :math:`p(\mathbf y)`.
+        :return: Analytic marginal :math:`p(\mathbf y)`: the fixed noise (or a `noise` passed here) added to the
+            covariance in the event order of `function_dist`.
         """
-        return super().marginal(function_dist, *args, **kwargs)
+        mean, covar = function_dist.mean, function_dist.lazy_covariance_matrix
+        if isinstance(covar, LazyEvaluatedKernelTensor):
+            covar = covar.evaluate_kernel()
+        interleaved = function_dist._interleaved
+        noise_covar = self._shaped_noise_covar(mean.shape, *params, interleaved=interleaved, **kwargs)
+        return function_dist.__class__(mean, covar + noise_covar, interleaved=interleaved)
 
 
 class MultitaskDirichletClassificationLikelihood(MultitaskFixedNoiseGaussianLikelihood):
@@ -544,7 +581,7 @@ class MultitaskDirichletClassificationLikelihood(MultitaskFixedNoiseGaussianLike
         if "targets" in kwargs:
             targets = kwargs.pop("targets")
             dtype = self.transformed_targets.dtype
-            new_noise, _, _ = self._prepare_targets(targets, dtype=dtype)
+            new_noise, _, _ = self._prepare_targets(targets, num_classes=self.num_classes, dtype=dtype)
             kwargs["noise"] = new_noise
         return super().__call__(input, *args, **kwargs)
 

@@ -193,8 +193,12 @@ class LocalQEPLinearModel:
 
         is exact (the log evidence for :math:`q=2`). Returns a dict with the mean `m` and the marginal variances `S`
         of :math:`q(\mathbf u)`, the mean `w` of the coefficients, :math:`\mathbb E_q\xi_g` (`Exi`), `rbar`, the
-        `elbo` (and its trace), `s`, `noise`, the Cholesky factor `R` of the precision of :math:`q(\mathbf u)`.
+        `elbo` (and its trace), `s`, `noise`, the Cholesky factor `R` of the precision of :math:`q(\mathbf u)`. All of
+        them belong to the last evaluated iterate (with `learn=True` and no convergence within `max_iter`, the scale
+        and noise are those at which `m`, `S` and the ELBO were computed, not the next M-step update).
         """
+        if int(max_iter) < 1:
+            raise ValueError(f"max_iter must be at least 1, got {max_iter}.")
         fixed = self.noise
         if fixed is not None:
             s2 = float(fixed)
@@ -230,16 +234,18 @@ class LocalQEPLinearModel:
                 print(f"vb {it}: elbo {elbo:.3f} s {s:.4g} noise {s2:.4g} ({time.time() - t0:.1f}s)")  # noqa: T001
             done = abs(elbo - elbo_prev) < tol
             elbo_prev = elbo
-            if learn and not done:
+            # the state of this iterate (q(xi) updated at its scale): what is returned
+            state = dict(m=m, S=S, rbar=rbar, elbo=elbo, s=s, noise=s2, R=R, Exi=prior.mixing_weights(r=rbar))
+            if done or it == max_iter - 1:
+                break
+            if learn:
                 if fixed is None:
                     s2 = quad / self.m
                 s = self._update_scale(Eu2, s)
             Exi = self.prior(s).mixing_weights(r=Eu2 / s)
-            if done:
-                break
         return dict(
-            m=m, S=S, w=self.coefficients(m), Exi=Exi, rbar=rbar, elbo=elbo, elbo_trace=np.array(trace), s=s,
-            noise=s2, R=R, iterations=it + 1, seconds=time.time() - t0, converged=bool(done),
+            state, w=self.coefficients(state["m"]), elbo_trace=np.array(trace), iterations=it + 1,
+            seconds=time.time() - t0, converged=bool(done),
         )
 
     def _update_scale(self, Eu2: Tensor, s: float) -> float:
