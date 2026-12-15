@@ -173,11 +173,15 @@ class LMCVariationalStrategy(_VariationalStrategy):
         return super().kl_divergence().sum(dim=self.latent_dim)
 
     @staticmethod
-    def _shared_mixing_kwargs(latent_dist: MultivariateQExponential, latent_dim: int) -> dict:
+    def _shared_mixing_kwargs(
+        latent_dist: MultivariateQExponential, latent_dim: int, tilt_shape: Optional[torch.Size] = None
+    ) -> dict:
         r"""
         The mixing law of the outputs of a consistent Q-EP LMC: the latent functions must share one mixing variable
         (their linear combinations are then a Q-EP with that mixing law), so the tilt :math:`(\nu,\rho)` must not
-        have the latent dimension (`latent_dim`, an index into the batch shape of `latent_dist`); it is removed.
+        vary along the latent dimension (`latent_dim`, an index into the batch shape of `latent_dist`); it is removed.
+        `tilt_shape` is the shape of the tilt before it was broadcast to the batch shape of `latent_dist` (e.g. one
+        tilt for each group of latent functions, `G x 1`, is shared by the latent functions of a group).
         """
         kwargs = dict(latent_dist.mixing_kwargs)
         nu, rho = latent_dist.nu, latent_dist.rho
@@ -186,14 +190,18 @@ class LMCVariationalStrategy(_VariationalStrategy):
         axis = latent_dim - (len(latent_dist.batch_shape) - nu.dim())  # the tilt broadcasts from the right
         if axis < 0:
             return kwargs
-        if nu.size(axis) > 1 or rho.size(axis) > 1:
+        shared = nu.size(axis) == 1 and rho.size(axis) == 1
+        if not shared and tilt_shape is not None:
+            source_axis = latent_dim - (len(latent_dist.batch_shape) - len(tilt_shape))
+            shared = source_axis < 0 or tilt_shape[source_axis] == 1
+        if not shared:
             raise ValueError(
                 "LMCVariationalStrategy with a consistent Q-EP needs one mixing variable shared by the latent "
                 "functions (linear combinations of latent Q-EPs with independent mixing variables are not a Q-EP), "
                 "but the variational distribution has one per latent function (its mixing_batch_shape includes the "
                 "latent dimension). Use the default mixing_batch_shape=torch.Size([]) (or a legacy Q-EP)."
             )
-        kwargs["nu"], kwargs["rho"] = nu.squeeze(axis), rho.squeeze(axis)
+        kwargs["nu"], kwargs["rho"] = nu.select(axis, 0), rho.select(axis, 0)
         return kwargs
 
     def __call__(
@@ -268,8 +276,9 @@ class LMCVariationalStrategy(_VariationalStrategy):
             else:
                 # consistent Q-EP: the latent functions share one mixing variable, so their linear combinations are
                 # a (multitask) Q-EP with the same mixing law
+                tilt_shape = None if prior else self._variational_tilt_shape()
                 function_dist = MultitaskMultivariateQExponential(
-                    mean, covar, **self._shared_mixing_kwargs(latent_dist, latent_dim)
+                    mean, covar, **self._shared_mixing_kwargs(latent_dist, latent_dim, tilt_shape)
                 )
 
         else:
@@ -289,7 +298,8 @@ class LMCVariationalStrategy(_VariationalStrategy):
 
             # Done!
             if isinstance(latent_dist, MultivariateQExponential):
-                mixing_kwargs = self._shared_mixing_kwargs(latent_dist, latent_dim)
+                tilt_shape = None if prior else self._variational_tilt_shape()
+                mixing_kwargs = self._shared_mixing_kwargs(latent_dist, latent_dim, tilt_shape)
             else:
                 mixing_kwargs = _prior_kwargs(latent_dist)
             function_dist = latent_dist.__class__(mean, covar, **mixing_kwargs)

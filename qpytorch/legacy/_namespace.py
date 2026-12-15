@@ -57,3 +57,27 @@ def moved_to_legacy(name: str, old_names: Iterable[str]) -> Callable:
         raise AttributeError(f"module {name!r} has no attribute {attr!r}")
 
     return __getattr__
+
+
+def moved_module(name: str, new_module: str, old_names: Iterable[str]) -> Callable:
+    """
+    ``__getattr__`` for a module ``name`` of the QPyTorch 0.3 development versions that has moved to ``new_module``
+    of :mod:`qpytorch.legacy` (e.g. ``qpytorch.distributions.legacy_multivariate_qexponential``): it resolves the
+    names the module had (``old_names``), with a :class:`DeprecationWarning`, to the objects of ``new_module`` (a
+    ``Legacy`` prefix is dropped), so that objects pickled before the move can still be loaded.
+    """
+    old_names = frozenset(old_names)
+
+    def __getattr__(attr: str):
+        if attr in old_names:
+            new_name = attr.replace("Legacy", "", 1)
+            warnings.warn(
+                f"{name}.{attr} has moved to {new_module}.{new_name}; the old module will be removed in a future "
+                "release.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return getattr(importlib.import_module(new_module), new_name)
+        raise AttributeError(f"module {name!r} has no attribute {attr!r}")
+
+    return __getattr__

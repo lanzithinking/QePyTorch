@@ -206,7 +206,8 @@ class DefaultPredictionStrategy:
             A `DefaultPredictionStrategy` model with `n + m` training examples, where the `m` fantasy examples have
             been added and all test-time caches have been updated.
         """
-        if not isinstance(full_output, _MULTITASK_DISTS):
+        multitask = isinstance(full_output, _MULTITASK_DISTS)
+        if not multitask:
             target_batch_shape = targets.shape[:-1]
         else:
             target_batch_shape = targets.shape[:-2]
@@ -216,15 +217,21 @@ class DefaultPredictionStrategy:
         batch_shape = full_inputs[0].shape[:-2]
 
         num_train = self.num_train
+        labels = full_targets  # the new strategy flattens the labels itself
 
-        if isinstance(full_output, _MULTITASK_DISTS):
+        if multitask:
+            # the flattened event of an (interleaved) multitask distribution is the row-major flattening of its
+            # `n x t` mean: flatten the fantasy targets and means in the same order as the training labels
             num_tasks = full_output.event_shape[-1]
-            full_mean = full_mean.view(*batch_shape, -1, num_tasks)
+            full_mean = full_mean.reshape(*batch_shape, -1, num_tasks)
             fant_mean = full_mean[..., (num_train // num_tasks) :, :]
-            full_targets = full_targets.view(*target_batch_shape, -1)
+            full_targets = full_targets.reshape(*target_batch_shape, -1)
+            flat_targets = targets.reshape(*target_batch_shape, -1)
+            flat_fant_mean = fant_mean.reshape(*fant_mean.shape[:-2], -1)
         else:
-            full_mean = full_mean.view(*batch_shape, -1)
+            full_mean = full_mean.reshape(*batch_shape, -1)
             fant_mean = full_mean[..., num_train:]
+            flat_targets, flat_fant_mean = targets, fant_mean
 
         # Evaluate fant x train and fant x fant covariance matrices, leave train x train unevaluated.
         fant_fant_covar = full_covar[..., num_train:, num_train:]
@@ -238,69 +245,81 @@ class DefaultPredictionStrategy:
         self.fantasy_inputs = inputs
         self.fantasy_targets = targets
 
-        r"""
-        Compute a new mean cache given the old mean cache.
-
-        We have \alpha = K^{-1}y, and we want to solve [K U; U' S][a; b] = [y; y_f], where U' is fant_train_covar,
-        S is fant_fant_covar, and y_f is (targets - fant_mean)
-
-        To do this, we solve the bordered linear system of equations for [a; b]:
-            AQ = U  # Q = fant_solve
-            [S - U'Q]b = y_f - U'\alpha   ==> b = [S - U'Q]^{-1}(y_f - U'\alpha)
-            a = \alpha - Qb
-        """
-        # Get cached K inverse decomp. (or compute if we somehow don't already have the covariance cache)
-        K_inverse = self.lik_train_train_covar.root_inv_decomposition()
-        fant_solve = K_inverse.matmul(fant_train_covar.transpose(-2, -1))
-
-        # Solve for "b", the lower portion of the *new* \\alpha corresponding to the fantasy points.
-        schur_complement = fant_fant_covar - fant_train_covar.matmul(fant_solve)
-
-        # we'd like to use a less hacky approach for the following, but einsum can be much faster than
-        # than unsqueezing/squeezing here (esp. in backward passes), unfortunately it currenlty has some
-        # issues with broadcasting: https://github.com/pytorch/pytorch/issues/15671
-        prefix = string.ascii_lowercase[: max(fant_train_covar.dim() - self.mean_cache.dim() - 1, 0)]
-        ftcm = torch.einsum(
-            prefix + "...yz,...z->" + prefix + "...y",
-            [fant_train_covar, self.mean_cache],
+        # With missing (old or fantasy) targets the posterior conditions on the observed targets only (under the
+        # 'mask' and 'fill' policies): the fantasy strategy then computes its caches from the combined data instead
+        # of updating them (the covariance of the training targets, possibly replaced, is still bordered).
+        nan_policy = settings.observation_nan_policy.value()
+        missing = nan_policy != "ignore" and bool(
+            torch.isnan(self.train_labels).any() or torch.isnan(targets).any()
         )
+        new_lt = new_root = new_covar_cache = fant_mean_cache = None
+        if not missing:
+            r"""
+            Compute a new mean cache given the old mean cache.
 
-        small_system_rhs = targets - fant_mean - ftcm
-        small_system_rhs = small_system_rhs.unsqueeze(-1)
-        # Schur complement of a spd matrix is guaranteed to be positive definite
-        schur_cholesky = psd_safe_cholesky(schur_complement)
-        fant_cache_lower = torch.cholesky_solve(small_system_rhs, schur_cholesky)
+            We have \alpha = K^{-1}y, and we want to solve [K U; U' S][a; b] = [y; y_f], where U' is fant_train_covar,
+            S is fant_fant_covar, and y_f is (targets - fant_mean)
 
-        # Get "a", the new upper portion of the cache corresponding to the old training points.
-        fant_cache_upper = self.mean_cache.unsqueeze(-1) - fant_solve.matmul(fant_cache_lower)
+            To do this, we solve the bordered linear system of equations for [a; b]:
+                AQ = U  # Q = fant_solve
+                [S - U'Q]b = y_f - U'\alpha   ==> b = [S - U'Q]^{-1}(y_f - U'\alpha)
+                a = \alpha - Qb
+            """
+            # Get cached K inverse decomp. (or compute if we somehow don't already have the covariance cache)
+            K_inverse = self.lik_train_train_covar.root_inv_decomposition()
+            fant_solve = K_inverse.matmul(fant_train_covar.transpose(-2, -1))
 
-        fant_cache_upper = fant_cache_upper.squeeze(-1)
-        fant_cache_lower = fant_cache_lower.squeeze(-1)
+            # Solve for "b", the lower portion of the *new* \\alpha corresponding to the fantasy points.
+            schur_complement = fant_fant_covar - fant_train_covar.matmul(fant_solve)
 
-        # New mean cache.
-        fant_mean_cache = torch.cat((fant_cache_upper, fant_cache_lower), dim=-1)
+            # we'd like to use a less hacky approach for the following, but einsum can be much faster than
+            # than unsqueezing/squeezing here (esp. in backward passes), unfortunately it currenlty has some
+            # issues with broadcasting: https://github.com/pytorch/pytorch/issues/15671
+            mean_cache = self.mean_cache
+            prefix = string.ascii_lowercase[: max(fant_train_covar.dim() - mean_cache.dim() - 1, 0)]
+            ftcm = torch.einsum(prefix + "...yz,...z->" + prefix + "...y", [fant_train_covar, mean_cache])
 
-        # now update the root and root inverse
-        new_lt = self.lik_train_train_covar.cat_rows(fant_train_covar, fant_fant_covar)
-        new_root = new_lt.root_decomposition().root
-        if settings.detach_test_caches.on():
-            new_covar_cache = new_lt.root_inv_decomposition().root.detach()
-        else:
-            new_covar_cache = new_lt.root_inv_decomposition().root
+            small_system_rhs = flat_targets - flat_fant_mean - ftcm
+            small_system_rhs = small_system_rhs.unsqueeze(-1)
+            # Schur complement of a spd matrix is guaranteed to be positive definite
+            schur_cholesky = psd_safe_cholesky(schur_complement)
+            fant_cache_lower = torch.cholesky_solve(small_system_rhs, schur_cholesky)
+
+            # Get "a", the new upper portion of the cache corresponding to the old training points.
+            fant_cache_upper = mean_cache.unsqueeze(-1) - fant_solve.matmul(fant_cache_lower)
+
+            fant_cache_upper = fant_cache_upper.squeeze(-1)
+            fant_cache_lower = fant_cache_lower.squeeze(-1)
+
+            # New mean cache.
+            fant_mean_cache = torch.cat((fant_cache_upper, fant_cache_lower), dim=-1)
+
+            # now update the root and root inverse
+            new_lt = self.lik_train_train_covar.cat_rows(fant_train_covar, fant_fant_covar)
+            new_root = new_lt.root_decomposition().root
+            if settings.detach_test_caches.on():
+                new_covar_cache = new_lt.root_inv_decomposition().root.detach()
+            else:
+                new_covar_cache = new_lt.root_inv_decomposition().root
+        elif self._replaced_train_covar:
+            new_lt = self.lik_train_train_covar.cat_rows(
+                fant_train_covar, fant_fant_covar, generate_roots=False, generate_inv_roots=False
+            )
 
         # Expand inputs accordingly if necessary (for fantasies at the same points)
+        repeat_shape = None
         if full_inputs[0].dim() <= full_targets.dim():
             fant_batch_shape = full_targets.shape[:1]
-            n_batch = len(full_mean.shape[:-1])
-            repeat_shape = fant_batch_shape + torch.Size([1] * n_batch)
+            repeat_shape = fant_batch_shape + torch.Size([1] * len(batch_shape))
             full_inputs = [fi.expand(fant_batch_shape + fi.shape) for fi in full_inputs]
             full_mean = full_mean.expand(fant_batch_shape + full_mean.shape)
             full_covar = BatchRepeatLinearOperator(full_covar, repeat_shape)
-            new_root = BatchRepeatLinearOperator(new_root, repeat_shape)
+            if new_root is not None:
+                new_root = BatchRepeatLinearOperator(new_root, repeat_shape)
             # no need to repeat the covar cache, broadcasting will do the right thing
 
-        if isinstance(full_output, _MULTITASK_DISTS):
-            full_mean = full_mean.view(*target_batch_shape, -1, num_tasks).contiguous()
+        if multitask:
+            full_mean = full_mean.reshape(*target_batch_shape, -1, num_tasks)
 
         # Create new DefaultPredictionStrategy object
         fant_strat = self.__class__(
@@ -308,7 +327,7 @@ class DefaultPredictionStrategy:
             train_prior_dist=self.train_prior_dist.__class__(
                 full_mean, full_covar, **_prior_kwargs(self.train_prior_dist)
             ),
-            train_labels=full_targets,
+            train_labels=labels,
             likelihood=fant_likelihood,
             root=new_root,
             inv_root=new_covar_cache,
@@ -317,14 +336,16 @@ class DefaultPredictionStrategy:
             # the training covariance is not the likelihood's (pseudo targets): keep the bordered covariance of the
             # old and the fantasy targets
             fant_lt = new_lt
-            if new_lt.dim() < fant_strat.lik_train_train_covar.dim():  # fantasies at the same points
-                fant_lt = BatchRepeatLinearOperator(new_lt, repeat_shape)
-            add_to_cache(fant_lt, "root_decomposition", RootLinearOperator(new_root))
-            add_to_cache(fant_lt, "root_inv_decomposition", RootLinearOperator(new_covar_cache))
+            if repeat_shape is not None and new_lt.dim() < fant_strat.lik_train_train_covar.dim():
+                fant_lt = BatchRepeatLinearOperator(new_lt, repeat_shape)  # fantasies at the same points
+            if new_root is not None:
+                add_to_cache(fant_lt, "root_decomposition", RootLinearOperator(new_root))
+                add_to_cache(fant_lt, "root_inv_decomposition", RootLinearOperator(new_covar_cache))
             fant_strat.replace_train_covar(fant_lt)
         fant_strat._tilt_shift = self._tilt_shift
-        fant_strat._set_mean_cache(fant_mean_cache)
-        add_to_cache(fant_strat, "covar_cache", new_covar_cache.to_dense())
+        if fant_mean_cache is not None:
+            fant_strat._set_mean_cache(fant_mean_cache)
+            add_to_cache(fant_strat, "covar_cache", new_covar_cache.to_dense())
         return fant_strat
 
     def replace_train_covar(self, train_train_covar: LinearOperator, tilt_shift=None) -> None:
@@ -414,7 +435,8 @@ class DefaultPredictionStrategy:
             kernel = kernel * kernel_mask  # Unfortunately, this makes the kernel dense at the moment.
             train_labels_offset = settings.observation_nan_policy._fill_tensor(train_labels_offset)
             mean_cache = kernel.solve(train_labels_offset).squeeze(-1)
-            mean_cache[missing] = torch.nan  # Ensure that nobody expects these values to be valid.
+            # Ensure that nobody expects these values to be valid (out of place: the solve is needed by backward).
+            mean_cache = mean_cache.masked_fill(missing, torch.nan)
         if settings.detach_test_caches.on():
             mean_cache = mean_cache.detach()
 
@@ -429,13 +451,15 @@ class DefaultPredictionStrategy:
         r"""
         :math:`r_y=(\mathbf y-\boldsymbol\mu)^\top\mathbf K^{-1}(\mathbf y-\boldsymbol\mu)` with
         :math:`\mathbf K` the covariance of the likelihood's marginal on the training data, and the number of
-        observed training targets. Uses :attr:`mean_cache` :math:`=\mathbf K^{-1}(\mathbf y-\boldsymbol\mu)`.
+        observed training targets. Uses the mean cache
+        :math:`\boldsymbol\alpha=\mathbf K^{-1}(\mathbf y-\boldsymbol\mu)` (over the observed targets).
         """
         offset = self.train_labels - lik.loc
         mask = self._observed_mask(nan_policy)
         observed = ~torch.isnan(self.train_labels) if mask is None else mask.expand_as(self.train_labels)
-        prod = offset * self.mean_cache
-        prod = torch.where(observed, prod, torch.zeros_like(prod))
+        # zero both factors of a missing target before the product (NaN * 0 has NaN gradients)
+        alpha = self._mean_cache(nan_policy)
+        prod = offset.masked_fill(~observed, 0.0) * alpha.masked_fill(~observed, 0.0)
         return prod.sum(-1), observed.sum(-1).to(prod.dtype)
 
     @property
@@ -677,13 +701,11 @@ class InterpolatedPredictionStrategy(DefaultPredictionStrategy):
         super().__init__(train_inputs, train_prior_dist, train_labels, likelihood)
         self.uses_wiski = uses_wiski
 
-    def _train_inv_quad(self, lik, nan_policy: str) -> tuple[Tensor, Tensor]:
-        # the mean cache of this strategy is not K^{-1}(y - mu): solve directly (missing targets are not supported)
-        offset = self.train_labels - lik.loc
-        observed = ~torch.isnan(self.train_labels)
-        offset = offset.masked_fill(~observed, 0.0)
-        r = lik.lazy_covariance_matrix.evaluate_kernel().inv_quad(offset.unsqueeze(-1))
-        return r, observed.sum(-1).to(offset.dtype)
+    def replace_train_covar(self, train_train_covar: LinearOperator, tilt_shift=None) -> None:
+        raise NotImplementedError(
+            f"{type(self).__name__} assumes the covariance of the training targets is an interpolated prior "
+            "covariance plus the likelihood's noise; use DefaultPredictionStrategy to replace it."
+        )
 
     def _exact_predictive_covar_inv_quad_form_cache(self, train_train_covar_inv_root, test_train_covar):
         train_interp_indices = test_train_covar.right_interp_indices
@@ -711,7 +733,24 @@ class InterpolatedPredictionStrategy(DefaultPredictionStrategy):
     def get_fantasy_strategy(self, inputs, targets, full_inputs, full_targets, full_output, **kwargs):
         r"""
         Implements the fantasy strategy described in https://arxiv.org/abs/2103.01454.
+
+        With missing (old or fantasy) targets under the 'mask' or 'fill' observation NaN policy, the fantasy strategy
+        is instead an interpolated strategy of the combined data (which conditions on the observed targets).
         """
+        if settings.observation_nan_policy.value() != "ignore" and bool(
+            torch.isnan(self.train_labels).any() or torch.isnan(targets).any()
+        ):
+            fant_strat = self.__class__(
+                train_inputs=full_inputs,
+                train_prior_dist=self.train_prior_dist.__class__(
+                    full_output.mean, full_output.lazy_covariance_matrix, **_prior_kwargs(self.train_prior_dist)
+                ),
+                train_labels=full_targets,
+                likelihood=self.likelihood.get_fantasy_likelihood(**kwargs),
+            )
+            fant_strat._tilt_shift = self._tilt_shift
+            return fant_strat
+
         full_mean, full_covar = full_output.mean, full_output.lazy_covariance_matrix
 
         batch_shape = full_inputs[0].shape[:-2]
@@ -745,6 +784,7 @@ class InterpolatedPredictionStrategy(DefaultPredictionStrategy):
         )
         add_to_cache(fant_strat, "interp_inner_prod", new_wmat)
         add_to_cache(fant_strat, "interp_response_cache", new_interp_response_cache)
+        fant_strat._tilt_shift = self._tilt_shift
         return fant_strat
 
     def prepare_dense_wmat(self, covar=None):
@@ -773,17 +813,25 @@ class InterpolatedPredictionStrategy(DefaultPredictionStrategy):
         return wmat.matmul(dinv_y)
 
     @property
-    @cached(name="mean_cache")
     def mean_cache(self):
+        r"""
+        :math:`\mathbf K_{UU}\mathbf W^\top\boldsymbol\alpha`, with :math:`\boldsymbol\alpha=\mathbf K^{-1}
+        (\mathbf y-\boldsymbol\mu)` over the targets that the posterior conditions on (under the observation NaN
+        policy; a missing target contributes nothing).
+        """
+        return self._interp_mean_cache(settings.observation_nan_policy.value())
+
+    @cached(name="interp_mean_cache")
+    def _interp_mean_cache(self, nan_policy: str) -> Tensor:
         train_train_covar = self.train_prior_dist.lazy_covariance_matrix
         train_interp_indices = train_train_covar.left_interp_indices
         train_interp_values = train_train_covar.left_interp_values
 
-        lik = self.likelihood(self.train_prior_dist, self.train_inputs)
-        train_mean, train_train_covar_with_noise = lik.mean, lik.lazy_covariance_matrix
-
-        mean_diff = (self.train_labels - train_mean).unsqueeze(-1)
-        train_train_covar_inv_labels = train_train_covar_with_noise.solve(mean_diff)
+        alpha = self._mean_cache(nan_policy)
+        observed = self._observed_mask(nan_policy)
+        if observed is not None:
+            alpha = alpha.masked_fill(~observed, 0.0)
+        train_train_covar_inv_labels = alpha.unsqueeze(-1)
 
         # New root factor
         base_size = train_train_covar.base_linear_op.size(-1)
@@ -985,6 +1033,9 @@ class InterpolatedPredictionStrategy(DefaultPredictionStrategy):
     def exact_predictive_covar(self, test_test_covar, test_train_covar):
         if settings.fast_pred_var.off() and settings.fast_pred_samples.off():
             return super().exact_predictive_covar(test_test_covar, test_train_covar)
+        if self._observed_mask(settings.observation_nan_policy.value()) is not None:
+            # the fast (interpolated) caches use every training target: condition on the observed targets exactly
+            return super().exact_predictive_covar(test_test_covar, test_train_covar)
 
         self._last_test_train_covar = test_train_covar
         test_interp_indices = test_train_covar.left_interp_indices
@@ -1035,12 +1086,53 @@ class LinearPredictionStrategy(DefaultPredictionStrategy):
         super().__init__(train_inputs, train_prior_dist, train_labels, likelihood)
 
     def _train_inv_quad(self, lik, nan_policy: str) -> tuple[Tensor, Tensor]:
-        # the mean cache of this strategy is not K^{-1}(y - mu): solve directly (missing targets are not supported)
-        offset = self.train_labels - lik.loc
-        observed = ~torch.isnan(self.train_labels)
-        offset = offset.masked_fill(~observed, 0.0)
-        r = lik.lazy_covariance_matrix.evaluate_kernel().inv_quad(offset.unsqueeze(-1))
-        return r, observed.sum(-1).to(offset.dtype)
+        r"""
+        :math:`r_y=(\mathbf y-\boldsymbol\mu)^\top(\mathbf X\mathbf X^\top+\mathbf D)^{-1}(\mathbf y-\boldsymbol\mu)`
+        over the observed targets, by the Woodbury identity in the feature space (see :attr:`mean_covar_cache`).
+        """
+        terms = self._feature_terms(nan_policy)
+        offset, noise, observed = terms["offset"], terms["noise"], terms["observed"]
+        rhs = terms["rhs"]  # X^T D^{-1} (y - mu)
+        chol = terms["chol"]  # L L^T = I + X^T D^{-1} X
+        half = torch.linalg.solve_triangular(chol, rhs, upper=False)
+        r = (offset.square() / noise).sum(-1) - half.square().sum((-1, -2))
+        n = observed.expand_as(offset).sum(-1).to(offset.dtype)
+        return r, n
+
+    @cached(name="feature_terms")
+    def _feature_terms(self, nan_policy: str) -> dict:
+        r"""
+        The training terms of the feature-space (Woodbury) formulas, over the targets the posterior conditions on
+        (the rows of a missing target are removed from the features :math:`\mathbf X` and the residuals): the
+        prior covariance of the training data is :math:`\mathbf X\mathbf X^\top` and :math:`\mathbf D` is the
+        diagonal noise covariance.
+        """
+        train_mean = self.train_prior_dist.mean
+        lt = self.train_prior_dist.lazy_covariance_matrix
+        if isinstance(lt, ConstantMulLinearOperator):
+            constant = lt.expanded_constant
+            lt = lt.base_linear_op
+        else:
+            constant = torch.tensor(1.0, dtype=lt.dtype, device=lt.device)
+
+        train_factor = lt.root.to_dense() * constant.sqrt()
+        noise = self.lik_train_train_covar._diag_tensor.diagonal(dim1=-1, dim2=-2)
+        offset = self.train_labels - train_mean
+        observed = self._observed_mask(nan_policy)
+        if observed is None:
+            observed = torch.ones_like(offset, dtype=torch.bool)
+        else:
+            train_factor = train_factor * observed.unsqueeze(-1).to(train_factor.dtype)
+            offset = offset.masked_fill(~observed, 0.0)
+
+        # the scatter matrix X^T D^{-1} X and the Cholesky factor of I + X^T D^{-1} X
+        d_sqrt_inv_train_factor = train_factor / noise.sqrt().unsqueeze(-1)
+        scatter_matrix = d_sqrt_inv_train_factor.mT @ d_sqrt_inv_train_factor
+        d = scatter_matrix.size(-1)
+        eye = torch.eye(d, dtype=scatter_matrix.dtype, device=scatter_matrix.device)
+        chol = psd_safe_cholesky(eye + scatter_matrix, upper=False)
+        rhs = train_factor.mT @ (offset / noise).unsqueeze(-1)
+        return {"offset": offset, "noise": noise, "observed": observed, "rhs": rhs, "chol": chol}
 
     def exact_prediction(
         self,
@@ -1114,66 +1206,47 @@ class LinearPredictionStrategy(DefaultPredictionStrategy):
         return (posterior_predictive_mean, posterior_predictive_covar)
 
     @property
-    @cached(name="mean_covar_cache")
     def mean_covar_cache(self) -> tuple[Tensor, Tensor]:
-        train_mean = self.train_prior_dist.mean
-        lt = self.train_prior_dist.lazy_covariance_matrix
-        if isinstance(lt, ConstantMulLinearOperator):
-            constant = lt.expanded_constant
-            lt = lt.base_linear_op
-        else:
-            constant = torch.tensor(1.0, dtype=lt.dtype, device=lt.device)
+        return self._mean_covar_cache(settings.observation_nan_policy.value())
 
-        train_factor = lt.root.to_dense()
-        noise = self.lik_train_train_covar._diag_tensor.diagonal(dim1=-1, dim2=-2)
-
-        # Compute the scatter matrix X^T D^{-1} X
-        d_sqrt_inv_train_factor = train_factor / noise.sqrt().unsqueeze(-1)
-        scatter_matrix = d_sqrt_inv_train_factor.mT @ d_sqrt_inv_train_factor
-
-        # Compute the Cholesky factor
-        # LL^T = (I + X^T D^{-1} X)
-        d = scatter_matrix.size(-1)
-        eye = torch.eye(d, dtype=scatter_matrix.dtype, device=scatter_matrix.device)
-        inv_scatter_chol = psd_safe_cholesky(eye + scatter_matrix, upper=False)
-
-        # The covar cache is L
+    @cached(name="mean_covar_cache")
+    def _mean_covar_cache(self, nan_policy: str) -> tuple[Tensor, Tensor]:
+        # The prior covariance of the training data is X X^T (X: the features, scaled by any constant multiplier) and
+        # the noise covariance D is diagonal; the targets that the posterior does not condition on (missing, under the
+        # observation NaN policy) are removed (their rows of X and residuals are zero).
+        terms = self._feature_terms(nan_policy)
+        # The covar cache is L, L L^T = I + X^T D^{-1} X
         # By the Woodbury formula
         # L^{-T} L^{-1} = (I + X^T D^{-1} X)^{-1} = I - X^T (D + X X^T)^{-1} X
         # and the posterior covariance at a point x is x^T (I - X^T (D + X X^T)^{-1} X) x
-        covar_cache = inv_scatter_chol
-
+        covar_cache = terms["chol"]
         # The mean cache is X^T (D + X X^T)^{-1} (y - \mu)
         # By the Searle identity
         # X^T (D + X X^T)^{-1} y = (I + X^T D^{-1} X)^{-1} X^T D^{-1} y = L^{-T} L^{-1} X^T D^{-1} y
-        d_sqrt_inv_train_y_offset = ((self.train_labels - train_mean) / noise).unsqueeze(-1)
-        mean_cache = torch.div(
-            torch.cholesky_solve(
-                train_factor.mT @ d_sqrt_inv_train_y_offset,
-                inv_scatter_chol,
-                upper=False,
-            ),
-            constant.sqrt(),
-        )
+        mean_cache = torch.cholesky_solve(terms["rhs"], covar_cache, upper=False)
         return mean_cache, covar_cache
 
     @property
-    @cached(name="mean_cache")
     def mean_cache(self):
         # For finite-basis GPs with d < n features,
         # it is more efficient to compute mean and covar caches together (as they rely on the same
-        # intermediate computations).
+        # intermediate computations; cached for each observation NaN policy).
         mean_cache, _ = self.mean_covar_cache
         return mean_cache
 
     @property
-    @cached(name="covar_cache")
     def covar_cache(self):
         # For finite-basis GPs with d < n features,
         # it is more efficient to compute mean and covar caches together (as they rely on the same
-        # intermediate computations).
+        # intermediate computations; cached for each observation NaN policy).
         _, covar_cache = self.mean_covar_cache
         return covar_cache
+
+    def replace_train_covar(self, train_train_covar: LinearOperator, tilt_shift=None) -> None:
+        raise NotImplementedError(
+            f"{type(self).__name__} assumes the covariance of the training targets is a low-rank prior covariance "
+            "plus diagonal noise; use DefaultPredictionStrategy to replace it."
+        )
 
     def get_fantasy_strategy(self, inputs, targets, full_inputs, full_targets, full_output, **kwargs):
         r"""Implements fantasy observation updates for linear models.
@@ -1199,10 +1272,13 @@ class LinearPredictionStrategy(DefaultPredictionStrategy):
         """
         res = self.__class__(
             train_inputs=full_inputs,
-            train_prior_dist=self.train_prior_dist.__class__(full_output.mean, full_output.lazy_covariance_matrix),
+            train_prior_dist=self.train_prior_dist.__class__(
+                full_output.mean, full_output.lazy_covariance_matrix, **_prior_kwargs(self.train_prior_dist)
+            ),
             train_labels=full_targets,
             likelihood=self.likelihood.get_fantasy_likelihood(**kwargs),
         )
+        res._tilt_shift = self._tilt_shift
         _, _ = res.mean_covar_cache  # populate the cache
         return res
 
@@ -1260,6 +1336,12 @@ class SQEPRPredictionStrategy(DefaultPredictionStrategy):
     def get_fantasy_strategy(self, inputs, targets, full_inputs, full_targets, full_output, **kwargs):
         raise NotImplementedError(
             "Fantasy observation updates not yet supported for models using SQEPRPredictionStrategy"
+        )
+
+    def replace_train_covar(self, train_train_covar: LinearOperator, tilt_shift=None) -> None:
+        raise NotImplementedError(
+            f"{type(self).__name__} assumes the covariance of the training targets is a low-rank prior covariance "
+            "plus diagonal noise; use DefaultPredictionStrategy to replace it."
         )
 
     def exact_prediction(

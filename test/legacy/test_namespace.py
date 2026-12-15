@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """The qpytorch.legacy namespace: legacy classes, fallback to qpytorch, deprecated Legacy-prefixed names."""
 
+import os
+import pickle
 import unittest
 import warnings
 
@@ -90,6 +92,36 @@ class TestLegacyNamespace(BaseTestCase, unittest.TestCase):
                 self.assertIn(f"qpytorch.legacy.{sub}.{name}", str(w[0].message))
         with self.assertRaises(AttributeError):
             qpytorch.distributions.LegacyNope
+
+    def test_unpickle_objects_saved_before_the_move(self):
+        """Objects pickled by the QPyTorch 0.3 development code before the legacy Q-EP moved to qpytorch.legacy."""
+        path = os.path.join(os.path.dirname(__file__), "data", "pre_move_legacy_objects.pkl")
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            with open(path, "rb") as f:
+                objs = pickle.load(f)
+        self.assertTrue(any(issubclass(x.category, DeprecationWarning) for x in w))
+        power = torch.tensor(1.2)
+        fresh = {
+            "mvqe": legacy.distributions.MultivariateQExponential(torch.zeros(3), torch.eye(3), power=power),
+            "mtmvqe": legacy.distributions.MultitaskMultivariateQExponential(
+                torch.zeros(3, 2), torch.eye(6), power=power
+            ),
+            "qe": legacy.distributions.QExponential(torch.zeros(2), torch.ones(2), power=power),
+            "prior": legacy.priors.QExponentialPrior(torch.tensor(0.0), torch.tensor(1.0), power=power),
+        }
+        for key, obj in fresh.items():
+            self.assertIs(type(objs[key]), type(obj))
+            value = obj.sample()
+            self.assertAllClose(objs[key].log_prob(value), obj.log_prob(value))
+        self.assertAllClose(objs["mvqe"].entropy(), fresh["mvqe"].entropy())
+        self.assertIs(type(objs["lik"]), legacy.likelihoods.QExponentialLikelihood)
+        self.assertIs(type(objs["mtlik"]), legacy.likelihoods.MultitaskQExponentialLikelihood)
+        self.assertIs(type(objs["vd"]), legacy.variational.CholeskyVariationalDistribution)
+        value = torch.randn(3)
+        marginal = legacy.likelihoods.QExponentialLikelihood(power=power)(fresh["mvqe"])
+        self.assertAllClose(objs["lik"](objs["mvqe"]).log_prob(value), marginal.log_prob(value))
+        self.assertIsInstance(objs["vd"](), legacy.distributions.MultivariateQExponential)
 
     def test_namespace_switch(self):
         """One namespace selects the version of a whole model (exact and variational)."""

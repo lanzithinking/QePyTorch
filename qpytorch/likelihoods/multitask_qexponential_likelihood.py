@@ -174,7 +174,8 @@ class _MultitaskQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
             )
         e_xi = e_xi.to(r.dtype).reshape(*e_xi.shape, 1)
         e_log_xi = e_log_xi.to(r.dtype).reshape(*e_log_xi.shape, 1)
-        fit = torch.where(r == 0, torch.zeros_like(r), e_xi * r)
+        zero = r == 0  # no 0 * inf for E[xi] = inf, neither in the value nor in the gradient
+        fit = torch.where(zero, torch.zeros_like(r), torch.where(zero, torch.ones_like(e_xi), e_xi) * r)
         res = -0.5 * (logdet + count * (math.log(2 * math.pi) - e_log_xi) + fit + trace)
         if "reduction" in kwargs:
             res = getattr(res, kwargs.pop("reduction"))()

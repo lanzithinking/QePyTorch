@@ -10,6 +10,7 @@ from linear_operator.operators import DenseLinearOperator, LowRankRootLinearOper
 from qpytorch.distributions import (
     MultitaskMultivariateQExponential,
     MultivariateQExponential,
+    QExponential,
     QExponentialMixing,
 )
 from qpytorch.distributions.qexponential_mixing import log_M
@@ -143,6 +144,64 @@ class TestMixingLaw(BaseTestCase, unittest.TestCase):
         nearby = QExponentialMixing(q, nu=torch.tensor(-1.0), rho=torch.tensor(1e-9))
         self.assertAllClose(mixing.mean, nearby.mean, rtol=1e-4, atol=1e-6)
         self.assertAllClose(mixing.mean_log, nearby.mean_log, rtol=1e-4, atol=1e-6)
+
+
+class TestMixingAtRhoZero(BaseTestCase, unittest.TestCase):
+    """The KL divergence and the derivative of log M at the boundary rho = 0 (review R7)."""
+
+    seed = 0
+
+    def test_kl_divergence(self):
+        q = torch.tensor(1.0, dtype=torch.float64)
+        zero = torch.tensor(0.0, dtype=torch.float64)
+        p = QExponentialMixing(q, nu=zero, rho=zero)
+        # E_p[xi] is infinite for q = 1: KL(p || F^(0, 2)) is infinite, KL(p || p) is 0
+        self.assertEqual(float(torch.distributions.kl_divergence(p, QExponentialMixing(q, nu=zero, rho=zero + 2))),
+                         math.inf)
+        self.assertAllClose(torch.distributions.kl_divergence(p, p), zero, atol=1e-10, rtol=0)
+        # q = 1.5, nu = 0: E_p[xi] is finite; KL(p || F^(0, rho)) = rho E_p[xi] / 2 + log M_0(rho)
+        q = torch.tensor(1.5, dtype=torch.float64)
+        p = QExponentialMixing(q, nu=zero, rho=zero)
+        rho = torch.tensor(2.0, dtype=torch.float64)
+        expected = 0.5 * rho * p.mean + log_M(q, zero, rho)
+        self.assertAllClose(torch.distributions.kl_divergence(p, QExponentialMixing(q, nu=zero, rho=rho)), expected,
+                            rtol=1e-6, atol=1e-8)
+
+    def test_kl_gradient_at_equal_rho(self):
+        q = torch.tensor(1.3, dtype=torch.float64)
+
+        def kl(nu1, rho1):
+            return torch.distributions.kl_divergence(
+                QExponentialMixing(q, nu=nu1, rho=rho1),
+                QExponentialMixing(q, nu=torch.tensor(1.0, dtype=torch.float64), rho=torch.tensor(2.0).double()),
+            )
+
+        nu1 = torch.tensor(3.0, dtype=torch.float64, requires_grad=True)
+        rho1 = torch.tensor(2.0, dtype=torch.float64, requires_grad=True)  # rho_1 = rho_2
+        kl(nu1, rho1).backward()
+        h = 1e-5
+        with torch.no_grad():
+            fd_rho = (kl(nu1, rho1 + h) - kl(nu1, rho1 - h)) / (2 * h)
+            fd_nu = (kl(nu1 + h, rho1) - kl(nu1 - h, rho1)) / (2 * h)
+        self.assertAllClose(rho1.grad, fd_rho, rtol=1e-5, atol=1e-7)
+        self.assertAllClose(nu1.grad, fd_nu, rtol=1e-5, atol=1e-7)
+
+    def test_log_M_right_derivative(self):
+        q = torch.tensor(1.5, dtype=torch.float64)
+        zero = torch.tensor(0.0, dtype=torch.float64)
+        rho = zero.clone().requires_grad_(True)
+        log_M(q, zero, rho).backward()
+        # d log M_0 / d rho at 0 = -E[xi] / 2 under the untilted law
+        self.assertAllClose(rho.grad, -0.5 * QExponentialMixing(q).mean, rtol=1e-8, atol=1e-10)
+        # a zero residual at the mode keeps finite gradients (E[xi] infinite for nu >= q - 1)
+        loc = torch.tensor(0.3, dtype=torch.float64, requires_grad=True)
+        for power in [1.0, 1.5]:
+            lp = QExponential(loc, torch.tensor(1.0, dtype=torch.float64), torch.tensor(power).double()).log_prob(
+                torch.tensor(0.3, dtype=torch.float64)
+            )
+            lp.backward()
+            self.assertTrue(bool(torch.isfinite(loc.grad)))
+            loc.grad = None
 
 
 if __name__ == "__main__":

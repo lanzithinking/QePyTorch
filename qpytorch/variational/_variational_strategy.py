@@ -18,6 +18,7 @@ from ..distributions import (
     MultitaskMultivariateQExponential,
     MultivariateNormal,
     MultivariateQExponential,
+    QExponentialMixing,
 )
 from ..legacy.distributions import (
     MultitaskMultivariateQExponential as LegacyMultitaskMultivariateQExponential,
@@ -28,7 +29,8 @@ from ..likelihoods import GaussianLikelihood, QExponentialLikelihood
 from ..legacy.likelihoods import _QExponentialLikelihoodBase as _LegacyQExponentialLikelihoodBase
 from ..means import Mean
 from ..models import ApproximateGP, ApproximateQEP, ExactGP, ExactQEP
-from ..models.exact_prediction_strategies import DefaultPredictionStrategy
+from ..lazy import LazyEvaluatedKernelTensor
+from ..models.exact_prediction_strategies import _prior_kwargs, DefaultPredictionStrategy
 from ..module import Module
 from gpytorch.utils.memoize import cached, clear_cache_hook
 from . import _VariationalDistribution
@@ -74,12 +76,17 @@ class _BaseExactQEP(ExactQEP):
         return MultivariateQExponential(mean, covar, power=self.likelihood.power)
 
 
-def _count_shared_mixing_once(kl: Tensor, q: Distribution, p: Distribution) -> Tensor:
+def _count_shared_mixing_once(
+    kl: Tensor, q: Distribution, p: Distribution, tilt_shape: Optional[torch.Size] = None
+) -> Tensor:
     r"""
-    For a consistent Q-EP whose batch of latent functions shares one mixing variable :math:`\xi` (a scalar tilt of
-    :math:`q(\xi)`), :func:`torch.distributions.kl.kl_divergence` counts :math:`\mathrm{KL}(q(\xi)\Vert p(\xi))`
-    once for every member of the batch. Spread one copy of it over the batch instead, so that the sum over the
-    batch is the KL divergence of the augmented variational family.
+    For a consistent Q-EP whose batch of latent functions shares mixing variables :math:`\xi` (a tilt of
+    :math:`q(\xi)` that is broadcast over batch dimensions: one mixing variable for the whole batch, or e.g. one for
+    each group of latent functions), :func:`torch.distributions.kl.kl_divergence` counts
+    :math:`\mathrm{KL}(q(\xi)\Vert p(\xi))` once for every member of the batch. Spread one copy of it over the members
+    that share a mixing variable instead, so that the sum over the batch is the KL divergence of the augmented
+    variational family. `tilt_shape` is the shape of the tilt of :math:`q(\xi)` before it was broadcast to the batch
+    shape (default: the shape of the tilt of `q`).
     """
     if not isinstance(p, MultivariateQExponential) or p.is_gaussian:
         return kl
@@ -89,11 +96,28 @@ def _count_shared_mixing_once(kl: Tensor, q: Distribution, p: Distribution) -> T
         q_mixing = getattr(q, "mixing", None)
         if q_mixing is None:
             return kl
-    if q_mixing.is_degenerate or q_mixing.nu.dim() > 0 or p.nu.dim() > 0 or kl.dim() == 0 or kl.numel() <= 1:
+    if q_mixing.is_degenerate or p.nu.dim() > 0 or kl.dim() == 0 or kl.numel() <= 1:
         return kl
-    n = kl.numel()
-    kl_xi = torch.distributions.kl.kl_divergence(q_mixing, p.mixing).to(kl.dtype)
-    return kl - kl_xi * (n - 1) / n
+    if q_mixing.nu.dim() == 0:  # one mixing variable for the whole batch
+        n = kl.numel()
+        kl_xi = torch.distributions.kl.kl_divergence(q_mixing, p.mixing).to(kl.dtype)
+        return kl - kl_xi * (n - 1) / n
+    shape = q_mixing.nu.shape if tilt_shape is None else torch.Size(tilt_shape)
+    if len(shape) > kl.dim():
+        return kl
+    shape = torch.Size([1] * (kl.dim() - len(shape)) + list(shape))
+    if any(s != 1 and s != k for s, k in zip(shape, kl.shape)):
+        return kl
+    shared_dims = [d for d in range(kl.dim()) if shape[d] == 1 and kl.shape[d] > 1]
+    if not shared_dims:
+        return kl
+    n = 1
+    nu, rho = q_mixing.nu.expand(kl.shape), q_mixing.rho.expand(kl.shape)
+    for d in shared_dims:
+        n *= kl.shape[d]
+        nu, rho = nu.narrow(d, 0, 1), rho.narrow(d, 0, 1)
+    kl_xi = torch.distributions.kl.kl_divergence(QExponentialMixing(q_mixing.power, nu=nu, rho=rho), p.mixing)
+    return kl - kl_xi.to(kl.dtype) * (n - 1) / n
 
 
 def _add_cache_hook(tsr: Tensor, pred_strat: DefaultPredictionStrategy) -> Tensor:
@@ -262,7 +286,20 @@ class _VariationalStrategy(Module, ABC):
         with settings.max_preconditioner_size(0):
             variational_dist, prior_dist = self.variational_distribution, self.prior_distribution
             kl_divergence = torch.distributions.kl.kl_divergence(variational_dist, prior_dist)
-        return _count_shared_mixing_once(kl_divergence, variational_dist, prior_dist)
+        return _count_shared_mixing_once(kl_divergence, variational_dist, prior_dist, self._variational_tilt_shape())
+
+    def _variational_tilt_shape(self) -> Optional[torch.Size]:
+        r"""
+        The shape of the tilt of the variational mixing law :math:`q(\xi)` (consistent Q-EP), before it is broadcast to
+        the batch shape of the latent functions; `None` if :math:`q(\xi)` has no tilt.
+        """
+        vd = getattr(self, "_variational_distribution", None)
+        if vd is None:  # e.g. an LMC strategy: the variational distribution of its base strategy
+            vd = getattr(getattr(self, "base_variational_strategy", None), "_variational_distribution", None)
+        tilt = getattr(vd, "mixing_tilt", {}) if vd is not None else {}
+        if not tilt:
+            return None
+        return torch.broadcast_shapes(tilt["nu"].shape, tilt["rho"].shape)
 
     @cached(name="amortized_exact_")
     def amortized_exact_(
@@ -302,26 +339,27 @@ class _VariationalStrategy(Module, ABC):
             else:
                 raise RuntimeError("Exact model can only handle Gaussian or Q-Exponential likelihoods")
 
-            # now fantasize around this model
-            # as this model is new, we need to compute a posterior to construct the prediction strategy
-            # which uses the likelihood pseudo caches
-            faked_points = torch.randn(
-                *pseudo_target_mean.shape[:-2],
-                1,
-                pseudo_inputs.shape[-1],
-                device=pseudo_inputs.device,
-                dtype=pseudo_inputs.dtype,
-            )
-            inducing_exact_model.eval()
-            _ = inducing_exact_model(faked_points)
-
-            # then we replace the covariance of the (pseudo) targets by the pseudo-point covariance: every solve of the
+            # now fantasize around this model: build its prediction strategy on the pseudo points directly (a general
+            # strategy, whatever the kernel: the structured ones assume the likelihood's noise covariance), then
+            # replace the covariance of the (pseudo) targets by the pseudo-point covariance: every solve of the
             # prediction strategy (mean, covariance, tilt; also of its fantasy strategies) uses it
-            pred_strat = inducing_exact_model.prediction_strategy
-            with torch.no_grad():
-                updated_lik_train_train_covar = pred_strat.train_prior_dist.lazy_covariance_matrix + pseudo_target_covar
-                pred_strat.replace_train_covar(updated_lik_train_train_covar)
-                pred_strat._tilt_shift = self._pseudo_tilt_shift(pred_strat)
+            inducing_exact_model.eval()
+            train_inputs = list(inducing_exact_model.train_inputs)
+            train_prior_dist = inducing_exact_model.forward(*train_inputs)
+            prior_covar = train_prior_dist.lazy_covariance_matrix
+            if isinstance(prior_covar, LazyEvaluatedKernelTensor):
+                prior_covar = prior_covar.evaluate_kernel()
+            train_prior_dist = train_prior_dist.__class__(
+                train_prior_dist.mean, prior_covar, **_prior_kwargs(train_prior_dist)
+            )
+            pred_strat = DefaultPredictionStrategy(
+                train_inputs=train_inputs,
+                train_prior_dist=train_prior_dist,
+                train_labels=inducing_exact_model.train_targets,
+                likelihood=inducing_exact_model.likelihood,
+            )
+            pred_strat.replace_train_covar(prior_covar + pseudo_target_covar)
+            pred_strat._tilt_shift = self._pseudo_tilt_shift(pred_strat)
 
             inducing_exact_model.prediction_strategy = pred_strat
         return inducing_exact_model

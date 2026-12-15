@@ -8,7 +8,7 @@ import torch
 from linear_operator.operators import BlockDiagLinearOperator
 
 import qpytorch
-from qpytorch.distributions import MultivariateQExponential, Power
+from qpytorch.distributions import MultivariateQExponential, Power, QExponentialMixing
 from qpytorch.test import BaseTestCase
 
 
@@ -98,6 +98,73 @@ class TestLMCMixing(BaseTestCase, unittest.TestCase):
             model(x)
         with self.assertRaisesRegex(ValueError, "mixing variable"):
             model(x, task_indices=torch.randint(4, (10,)))
+
+
+class _GroupedLMC(qpytorch.models.ApproximateQEP):
+    """Two groups of three latent functions (batch 2 x 3), with the given shape of the variational tilt."""
+
+    def __init__(self, mixing_batch_shape, lmc=True):
+        vd = qpytorch.variational.CholeskyVariationalDistribution(
+            8, batch_shape=torch.Size([2, 3]), power=torch.tensor(1.0), mixing_batch_shape=mixing_batch_shape
+        )
+        strategy = qpytorch.variational.VariationalStrategy(self, torch.rand(2, 3, 8, 1), vd)
+        if lmc:
+            strategy = qpytorch.variational.LMCVariationalStrategy(strategy, num_tasks=4, num_latents=3, latent_dim=-1)
+        super().__init__(strategy)
+        self.power = torch.tensor(1.0)
+        self.mean_module = qpytorch.means.ConstantMean(batch_shape=torch.Size([2, 3]))
+        self.covar_module = qpytorch.kernels.RBFKernel(batch_shape=torch.Size([2, 3]))
+
+    def forward(self, x):
+        return MultivariateQExponential(self.mean_module(x), self.covar_module(x), power=self.power)
+
+
+class TestGroupSharedMixing(BaseTestCase, unittest.TestCase):
+    """A tilt shared by the latent functions of a group (2 x 1) is accepted by LMC, its KL counted once (review R8)."""
+
+    seed = 0
+
+    def test_lmc_accepts_group_tilt(self):
+        x = torch.rand(2, 1, 5, 1)
+        model = _GroupedLMC(torch.Size([2, 1]))
+        with torch.no_grad():
+            model.variational_strategy.base_variational_strategy._variational_distribution.variational_nu = (
+                torch.tensor([[2.0], [5.0]])
+            )
+        out = model(x)
+        self.assertEqual(out.nu.shape, torch.Size([2]))
+        self.assertAllClose(out.nu, torch.tensor([2.0, 5.0]))
+        indexed = model(x, task_indices=torch.randint(4, (2, 1, 5)))
+        self.assertAllClose(indexed.nu, torch.tensor([2.0, 5.0]))
+        for shape in [torch.Size([2, 3]), torch.Size([1, 3]), torch.Size([3])]:
+            model = _GroupedLMC(shape)
+            with self.assertRaisesRegex(ValueError, "mixing variable"):
+                model(x)
+            with self.assertRaisesRegex(ValueError, "mixing variable"):
+                model(x, task_indices=torch.randint(4, (2, 1, 5)))
+
+    def test_kl_counts_group_mixing_once(self):
+        nu, rho = torch.tensor([[2.0], [5.0]]), torch.tensor([[1.5], [3.0]])
+        kls = {}
+        for shape in [torch.Size([2, 1]), torch.Size([2, 3])]:
+            torch.manual_seed(0)
+            model = _GroupedLMC(shape, lmc=False)
+            vd = model.variational_strategy._variational_distribution
+            with torch.no_grad():
+                vd.variational_nu = nu.expand(shape)
+                vd.variational_rho = rho.expand(shape)
+            kls[shape] = model.variational_strategy.kl_divergence()
+        prior = model.variational_strategy.prior_distribution
+        kl_xi = torch.distributions.kl_divergence(QExponentialMixing(torch.tensor(1.0), nu=nu, rho=rho), prior.mixing)
+        # independent tilts count KL(q(xi_g) || p(xi)) for each of the 3 latent functions of a group, shared once
+        self.assertAllClose(kls[torch.Size([2, 1])].sum(), kls[torch.Size([2, 3])].sum() - 2 * kl_xi.sum(), rtol=1e-5)
+        # the LMC strategy sums over the latent functions
+        torch.manual_seed(0)
+        model = _GroupedLMC(torch.Size([2, 1]))
+        vd = model.variational_strategy.base_variational_strategy._variational_distribution
+        with torch.no_grad():
+            vd.variational_nu, vd.variational_rho = nu, rho
+        self.assertAllClose(model.variational_strategy.kl_divergence(), kls[torch.Size([2, 1])].sum(-1), rtol=1e-5)
 
 
 class TestLegacyMultitaskStrategy(BaseTestCase, unittest.TestCase):

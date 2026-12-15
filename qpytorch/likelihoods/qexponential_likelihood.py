@@ -225,12 +225,16 @@ class _QExponentialLikelihoodBase(Likelihood):
         e_log_xi = e_log_xi.to(mean.dtype).reshape(*e_log_xi.shape, *trailing)
 
         resid2 = (target - mean).square()
-        fit = torch.where(resid2 == 0, torch.zeros_like(resid2), e_xi * resid2)  # no 0 * inf for E[xi] = inf
+        if nan_policy == "fill":
+            resid2 = resid2.masked_fill(missing, 0.0)
+        # no 0 * inf for E[xi] = inf, neither in the value nor in the gradient
+        zero = resid2 == 0
+        fit = torch.where(zero, torch.zeros_like(resid2), torch.where(zero, torch.ones_like(e_xi), e_xi) * resid2)
         res = noise.log() + math.log(2 * math.pi) - e_log_xi + (fit + variance) / noise
         res = res.mul(-0.5)
 
         if nan_policy == "fill":
-            res = res * ~missing
+            res = res.masked_fill(missing, 0.0)
 
         # Do appropriate summation for multitask QExponential likelihoods
         if num_event_dim > 1:

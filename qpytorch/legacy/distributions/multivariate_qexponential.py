@@ -78,6 +78,14 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
             super().__init__(loc=mean, covariance_matrix=covariance_matrix, validate_args=validate_args)
         self.power = power
 
+    def __setstate__(self, state: dict) -> None:
+        # an object pickled before the legacy Q-EP moved to qpytorch.legacy (as LegacyMultivariateQExponential) has its
+        # class-private attribute under the old class name
+        old = "_LegacyMultivariateQExponential__unbroadcasted_scale_tril"
+        if old in state:
+            state.setdefault("_MultivariateQExponential__unbroadcasted_scale_tril", state.pop(old))
+        self.__dict__.update(state)
+
     def _extended_shape(self, sample_shape: torch.Size = torch.Size()) -> torch.Size:
         """
         Returns the size of the sample returned by the distribution, given

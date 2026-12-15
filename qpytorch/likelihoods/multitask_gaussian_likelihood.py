@@ -29,6 +29,19 @@ from ..utils.warnings import GPInputWarning
 from .noise_models import FixedGaussianNoise, MultitaskHomoskedasticNoise, Noise
 
 
+def _has_task_dim(noise: Tensor, batch_shape: torch.Size, num_tasks: int) -> bool:
+    r"""Whether a fixed noise (`... x n`) has a task dimension (`... x t x n`) for outputs of batch `batch_shape`."""
+    if noise.dim() < 2 or noise.shape[-2] != num_tasks:
+        return False
+    if noise.dim() > len(batch_shape) + 1:
+        return True
+    try:  # the leading dimensions are a batch shape: one noise per batch element, shared by the tasks
+        torch.broadcast_shapes(noise.shape[:-1], batch_shape)
+    except RuntimeError:
+        return True
+    return False
+
+
 def _fixed_multitask_noise_covar(
     likelihood: Likelihood,
     base_shape: torch.Size,
@@ -42,8 +55,11 @@ def _fixed_multitask_noise_covar(
     (interleaved or task-major) of a multitask output of shape `base_shape` (`... x n x t`).
 
     The fixed noise (or a `noise` passed at call time) is either one variance per data point (`... x n`), shared by
-    the tasks, or one per data point and task, given task-major (`... x t x n`, recognized by its second to last
-    dimension being `t`). A learned additional noise (`learn_additional_noise=True`) is added.
+    the tasks, or one per data point and task, given task-major (`... x t x n`). A noise has a task dimension if its
+    second to last dimension is `t` and it has more dimensions than the batch shape of the output plus one, or its
+    leading dimensions are not a batch shape of the output (e.g. `t x n` for a non-batch output): a noise
+    `t x n` of a batch of `t` outputs is one noise per batch element (shared by the tasks); give a noise per task of
+    a batch as `... x t x n`. A learned additional noise (`learn_additional_noise=True`) is added.
     """
     num_data, num_tasks = base_shape[-2:]
     batch_shape = base_shape[:-2]
@@ -53,7 +69,7 @@ def _fixed_multitask_noise_covar(
     noise = None
     if not isinstance(res, ZeroLinearOperator):
         noise = res.diagonal(dim1=-1, dim2=-2)
-        if noise.dim() < 2 or noise.shape[-2] != num_tasks:
+        if not _has_task_dim(noise, batch_shape, num_tasks):
             noise = noise.unsqueeze(-2)  # shared by the tasks
     if likelihood.second_noise_covar is not None:
         second = likelihood.second_noise_covar(shape=torch.Size([*batch_shape, num_tasks, num_data]))

@@ -480,7 +480,18 @@ class _TiltedQuadrature:
         self.rho_zero = (rho_f.detach() == 0).reshape(batch_shape)
         self.log_M = self._log_Z
         if bool(self.rho_zero.any()):
-            self.log_M = torch.where(self.rho_zero, _log_M_at_zero(q, nu.expand(batch_shape)), self._log_Z)
+            nu_b = nu.expand(batch_shape)
+            at_zero = _log_M_at_zero(q, nu_b)
+            if rho.requires_grad:
+                # the right derivative in rho at rho = 0, d log M / d rho = -E[xi]/2 with E[xi] = M_{nu+2}(0) / M_nu(0)
+                # (the mean of F_q^{(nu, 0)}), where it is finite (nu < q - 1); where E[xi] is infinite the derivative
+                # is left 0, so that a zero residual (rho + r with r = 0 at the mode) has a zero gradient, not NaN
+                e_xi = torch.exp(_log_M_at_zero(q.detach(), nu_b.detach() + 2.0) - at_zero.detach())
+                ok = self.rho_zero & torch.isfinite(e_xi)
+                slope = torch.where(ok, -0.5 * e_xi, torch.zeros_like(e_xi))
+                rho_b = rho.expand(batch_shape)
+                at_zero = at_zero + slope * (rho_b - rho_b.detach())
+            self.log_M = torch.where(self.rho_zero, at_zero, self._log_Z)
 
     @staticmethod
     def _psi(s: Tensor, q: Tensor, nu: Tensor, rho: Tensor) -> Tensor:
@@ -979,7 +990,19 @@ def kl_mixing_mixing(p: QExponentialMixing, q: QExponentialMixing) -> Tensor:
     w = torch.exp(quad.log_weights())
     e_log = (w * quad.nodes).sum(-1)
     e_xi = (w * torch.exp(quad.nodes)).sum(-1)
-    res = 0.5 * dnu * e_log - 0.5 * torch.where(drho == 0, 0.0, drho * e_xi) - quad.log_M
+    if bool(quad.rho_zero.any()):
+        # on the boundary rho = 0 the moments of p in closed form (a finite window of nodes misses the heavy right
+        # tail of xi: E[xi] is infinite for nu >= q - 1)
+        q_p, nu_p = p.power.to(_DTYPE), p.nu.to(_DTYPE)
+        e_log = torch.where(quad.rho_zero, _mean_log_at_zero(q_p, nu_p), e_log)
+        e_xi = torch.where(quad.rho_zero, torch.exp(_log_M_at_zero(q_p, nu_p + 2.0) - _log_M_at_zero(q_p, nu_p)), e_xi)
+    # (rho_1 - rho_2) E_1[xi], with 0 * inf = 0: E_1[xi] is infinite only on the boundary rho_1 = 0, where
+    # rho_1 - rho_2 <= 0, so the term is -inf unless rho_1 = rho_2 (and the KL divergence is +inf)
+    finite = torch.isfinite(e_xi)
+    fit = drho * torch.where(finite, e_xi, torch.zeros_like(e_xi))
+    if not bool(finite.all()):
+        fit = torch.where(finite | (drho == 0), fit, torch.full_like(fit, -math.inf))
+    res = 0.5 * dnu * e_log - 0.5 * fit - quad.log_M
     res = res + q.log_normalizer().to(_DTYPE)
     return res.to(p._dtype)
 
