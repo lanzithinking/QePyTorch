@@ -42,7 +42,7 @@ class QExponential(Distribution):
     :math:`(2\pi\sigma^2)^{-1/2}M_{\nu+1}(\rho+z^2)/M_\nu(\rho)`, :math:`z=(x-\mu)/\sigma`; the marginals of exact
     QEP posteriors are of this form. Each element of a batch has its own mixing variable.
 
-    Unlike the legacy univariate distribution (:class:`~qpytorch.distributions.LegacyQExponential`), whose density
+    Unlike the legacy univariate distribution (:class:`qpytorch.legacy.distributions.QExponential`), whose density
     carries a factor :math:`|x-\mu|^{q/2-1}`, this density is exactly the q-exponential (generalized normal) one.
     As for the legacy distribution, `stddev` and `variance` refer to the scale :math:`\sigma`; the standard deviation
     of :math:`x` is :math:`\sigma` times :attr:`rescalor` (:math:`\sqrt{\kappa_q}` for the untilted law).

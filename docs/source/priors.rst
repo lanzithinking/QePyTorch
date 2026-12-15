@@ -6,6 +6,10 @@ qpytorch.priors
 
 QPyTorch prior objects are ported from GPyTorch excepted those :hlmod:`highlighted`.
 
+.. note::
+  The Q-exponential priors of the legacy Q-EP of QPyTorch v0.2 (Li et al., 2023) have the same names in
+  :mod:`qpytorch.legacy.priors`; see :doc:`qpytorch.legacy <legacy>`.
+
 .. automodule:: qpytorch.priors
 .. currentmodule:: qpytorch.priors
 
@@ -61,20 +65,6 @@ Standard Priors
 
 .. autoclass:: QExponentialPrior
    :members:
-
-:hlmod:`LegacyMultivariateQExponentialPrior`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyMultivariateQExponentialPrior
-   :members:
-
-
-:hlmod:`LegacyQExponentialPrior`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyQExponentialPrior
-   :members:
-
 
 :hidden:`SmoothedBoxPrior`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -5,7 +5,8 @@ from __future__ import annotations
 from linear_operator.operators import MaskedLinearOperator
 
 from .. import settings
-from ..distributions import LegacyMultivariateQExponential, MultivariateNormal, MultivariateQExponential
+from ..distributions import MultivariateNormal, MultivariateQExponential
+from ..legacy.distributions import MultivariateQExponential as LegacyMultivariateQExponential
 from ..models.exact_prediction_strategies import _prior_kwargs
 from ..likelihoods import _GaussianLikelihoodBase, _QExponentialLikelihoodBase
 from .marginal_log_likelihood import MarginalLogLikelihood

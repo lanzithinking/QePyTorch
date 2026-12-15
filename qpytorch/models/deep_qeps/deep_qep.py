@@ -8,13 +8,11 @@ import torch
 from linear_operator.operators import BlockDiagLinearOperator
 
 from ... import settings
-from ...distributions import (
-    LegacyMultitaskMultivariateQExponential,
-    LegacyMultivariateQExponential,
-    LegacyQExponential,
-    MultitaskMultivariateNormal,
-    MultitaskMultivariateQExponential,
-    MultivariateQExponential,
+from ...distributions import MultitaskMultivariateNormal, MultitaskMultivariateQExponential, MultivariateQExponential
+from ...legacy.distributions import (
+    MultitaskMultivariateQExponential as LegacyMultitaskMultivariateQExponential,
+    MultivariateQExponential as LegacyMultivariateQExponential,
+    QExponential as LegacyQExponential,
 )
 from ...distributions.multitask_multivariate_qexponential import _tilt_without_dim
 from ...likelihoods import Likelihood
@@ -86,7 +84,7 @@ class DeepQEPLayer(ApproximateQEP):
     :math:`\xi_\ell` (use a variational distribution with a scalar mixing tilt, i.e. `mixing_batch_shape=[]`, the
     default); given :math:`\xi_\ell` the layer is a deep GP layer with amplitude :math:`1/\xi_\ell`, and samples of
     :math:`\xi_\ell\sim q(\xi_\ell)` are propagated through the following layers. With a legacy variational
-    distribution (e.g. :class:`~qpytorch.variational.LegacyCholeskyVariationalDistribution`) the layer is that of the
+    distribution (e.g. :class:`qpytorch.legacy.variational.CholeskyVariationalDistribution`) the layer is that of the
     legacy deep Q-EP (QPyTorch v0.2).
 
     See the documentation for __call__ below for more details below. Note that the behavior of __call__

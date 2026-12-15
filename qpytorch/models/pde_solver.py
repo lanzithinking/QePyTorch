@@ -6,7 +6,8 @@ from torch.func import vmap, jacrev
 from linear_operator.operators import IdentityLinearOperator, DiagLinearOperator
 
 from .approximate_qep import ApproximateQEP
-from ..distributions import LegacyMultivariateQExponential, MultivariateQExponential
+from ..distributions import MultivariateQExponential
+from ..legacy.distributions import MultivariateQExponential as LegacyMultivariateQExponential
 
 class PDESolver(ApproximateQEP):
     """

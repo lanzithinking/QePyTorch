@@ -12,7 +12,6 @@ from torch.distributions.kl import register_kl
 
 from gpytorch.distributions.distribution import Distribution
 from gpytorch.distributions.multivariate_normal import MultivariateNormal
-from .legacy_multivariate_qexponential import LegacyMultivariateQExponential
 from .multivariate_qexponential import MultivariateQExponential
 
 try:
@@ -104,8 +103,3 @@ def kl_qep_qep(p_dist, q_dist):
     e_log_xi = mixing.mean_log.to(inv_quad.dtype)
     res = 0.5 * (d * math.log(2 * math.pi) + logdet - d * e_log_xi + e_xi * inv_quad)
     return res + torch.distributions.kl.kl_divergence(mixing, q_dist.mixing).to(res.dtype)
-
-
-@register_kl(Delta, LegacyMultivariateQExponential)
-def kl_delta_legacy_qep(p_dist, q_dist):
-    return -q_dist.log_prob(p_dist.mean)

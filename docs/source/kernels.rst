@@ -226,13 +226,6 @@ Specialty Kernels
    :members:
 
 
-:hlmod:`LegacyQExponentialSymmetrizedKLKernel`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyQExponentialSymmetrizedKLKernel
-   :members:
-
-
 Kernels for Scalable GP/QEP Regression Methods
 -----------------------------------------------
 

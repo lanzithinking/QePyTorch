@@ -27,7 +27,7 @@ Solving and Learning PDE with QEP
 Due to the enhanced capability to handle inhomogeneity, QEP can be used to solve and learn partial differential equations (PDEs).
 We demonstrate in `Yu and Lan (2025)`_ QEP model with `q=1` as a superior probabilistic compared with GP.
 See this `solving PDE with QEP`_ example for a demonstration with Burgers' equation.
-It reproduces the paper with the legacy Q-EP (QPyTorch v0.2) and compares it with the consistent Q-EP.
+It reproduces the paper with the legacy Q-EP of QPyTorch v0.2 (``qpytorch.legacy``) and compares it with the consistent Q-EP.
 
 
 .. toctree::

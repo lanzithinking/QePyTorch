@@ -8,12 +8,13 @@ import torch
 from linear_operator.operators import DenseLinearOperator, LowRankRootLinearOperator
 
 from qpytorch.distributions import (
-    LegacyMultitaskMultivariateQExponential,
     MultitaskMultivariateQExponential,
     MultivariateQExponential,
     QExponentialMixing,
 )
 from qpytorch.distributions.qexponential_mixing import log_M
+from qpytorch.legacy.distributions import MultitaskMultivariateQExponential as LegacyMultitaskMultivariateQExponential
+from qpytorch.legacy.distributions import MultivariateQExponential as LegacyMultivariateQExponential
 from qpytorch.test import BaseTestCase
 
 
@@ -46,8 +47,6 @@ class TestTaskMajorEvent(BaseTestCase, unittest.TestCase):
         legacy = LegacyMultitaskMultivariateQExponential(
             self.mean, self.covar, power=torch.tensor(1.0, dtype=torch.float64), interleaved=False
         )
-        from qpytorch.distributions import LegacyMultivariateQExponential
-
         flat = LegacyMultivariateQExponential(
             self.mean.T.reshape(-1), self.covar, power=torch.tensor(1.0, dtype=torch.float64)
         )

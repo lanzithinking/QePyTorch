@@ -12,7 +12,8 @@ import torch
 from gpytorch.utils.warnings import OldVersionWarning
 
 from ..constraints import Positive
-from ..distributions import Distribution, LegacyMultivariateQExponential, MultivariateNormal, MultivariateQExponential
+from ..distributions import Distribution, MultivariateNormal, MultivariateQExponential
+from ..legacy.distributions import MultivariateQExponential as LegacyMultivariateQExponential
 from ..distributions.qexponential_mixing import _as_power
 from ..module import Module
 
@@ -35,7 +36,7 @@ class _VariationalDistribution(Module, ABC):
     distribution (marginally identical, uncorrelated latent functions); pass `mixing_batch_shape=batch_shape` for
     independent mixing variables. The tilt starts at :math:`\nu=\rho=M`, the number of inducing values that share
     a mixing variable (see `nu_init` and `rho_init` of :meth:`_register_qep`). The legacy variational distributions
-    (:mod:`qpytorch.variational.legacy_variational_distribution`) give the legacy Q-EP (Li et al., 2023) instead.
+    (:mod:`qpytorch.legacy.variational`) give the legacy Q-EP (Li et al., 2023) instead.
 
     :ivar torch.dtype dtype: The dtype of the VariationalDistribution parameters
     :ivar torch.dtype device: The device of the VariationalDistribution parameters

@@ -6,7 +6,7 @@ See the `Q-Exponential Latent Variable Model (QEP-LVM)`_ for example.
 Interestingly, QEP-LVM learns latent representations regularized by the parameter :math:`q>0`: 
 smaller :math:`q` leads to more compact latent representation.
 Check this `QEP-LVM regularizes latent representations`_ notebook.
-Both notebooks reproduce `Obite et al. (2025)`_ with the legacy Q-EP (QPyTorch v0.2) and compare it with the consistent Q-EP:
+Both notebooks reproduce `Obite et al. (2025)`_ with the legacy Q-EP of QPyTorch v0.2 (``qpytorch.legacy``) and compare it with the consistent Q-EP:
 the regularization comes from the legacy prior on the latent variables, whose density has a pole at zero for :math:`q<2`.
 
 .. toctree::

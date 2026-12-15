@@ -73,7 +73,7 @@ class VariationalLatentVariable(LatentVariable):
     :class:`~qpytorch.priors.MultivariateQExponentialPrior`) the variational approximation is a Gaussian
     :math:`q(\\mathbf X)=\\prod_n\\mathcal N(\\boldsymbol\\mu_n,\\mathbf S_n)` with diagonal :math:`\\mathbf S_n`, as in the
     Bayesian cQEP-LVM, and the KL term is the bound of :class:`~qpytorch.mlls.KLQExponentialAddedLossTerm`.
-    With a legacy prior (e.g. :class:`~qpytorch.priors.LegacyQExponentialPrior`) it is an isotropic legacy
+    With a legacy prior (e.g. :class:`qpytorch.legacy.priors.QExponentialPrior`) it is an isotropic legacy
     Q-Exponential distribution, as in QPyTorch v0.2.
 
     :param int n: Size of the latent space.
@@ -101,12 +101,15 @@ class VariationalLatentVariable(LatentVariable):
 
     @property
     def _legacy(self) -> bool:
-        from ...distributions import LegacyMultivariateQExponential, LegacyQExponential
+        from ...legacy.distributions import (
+            MultivariateQExponential as LegacyMultivariateQExponential,
+            QExponential as LegacyQExponential,
+        )
 
         return isinstance(self.prior_x, (LegacyQExponential, LegacyMultivariateQExponential))
 
     def forward(self):
-        from ...distributions import LegacyQExponential
+        from ...legacy.distributions import QExponential as LegacyQExponential
         from ...mlls import KLQExponentialAddedLossTerm
 
         # Variational distribution over the latent variable q(x)

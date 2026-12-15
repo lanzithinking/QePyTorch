@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 import torch
 
-from qpytorch.distributions import LegacyQExponential as QExponential
+from qpytorch.legacy.distributions import QExponential
 from qpytorch.test import BaseTestCase
 
 

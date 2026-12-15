@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..legacy._namespace import moved_to_legacy
+
 from gpytorch.kernels import keops
 from gpytorch.kernels.additive_structure_kernel import AdditiveStructureKernel
 from gpytorch.kernels.arc_kernel import ArcKernel
@@ -30,7 +32,6 @@ from gpytorch.kernels.piecewise_polynomial_kernel import PiecewisePolynomialKern
 from gpytorch.kernels.polynomial_kernel import PolynomialKernel
 from .polynomial_kernel_grad import PolynomialKernelGrad
 from gpytorch.kernels.product_structure_kernel import ProductStructureKernel
-from .legacy_qexponential_symmetrized_kl_kernel import LegacyQExponentialSymmetrizedKLKernel
 from .qexponential_symmetrized_kl_kernel import QExponentialSymmetrizedKLKernel
 from gpytorch.kernels.rbf_kernel import RBFKernel
 from .rbf_kernel_grad import RBFKernelGrad
@@ -72,7 +73,6 @@ __all__ = [
     "ProductKernel",
     "ProductStructureKernel",
     "QExponentialSymmetrizedKLKernel",
-    "LegacyQExponentialSymmetrizedKLKernel",
     "RBFKernel",
     "RFFKernel",
     "RBFKernelGrad",
@@ -87,3 +87,11 @@ __all__ = [
     "Matern52KernelGrad",
     "Matern52KernelGradGrad",
 ]
+
+# The Legacy-prefixed names of the QPyTorch 0.3 development versions; the legacy Q-EP is in qpytorch.legacy.
+__getattr__ = moved_to_legacy(
+    __name__,
+    (
+        "LegacyQExponentialSymmetrizedKLKernel",
+    ),
+)

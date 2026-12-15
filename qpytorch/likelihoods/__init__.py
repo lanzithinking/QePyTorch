@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..legacy._namespace import moved_to_legacy
+
 from .bernoulli_likelihood import BernoulliLikelihood
 from .beta_likelihood import BetaLikelihood
 from .gaussian_likelihood import (
@@ -20,14 +22,6 @@ from .qexponential_likelihood import (
 )
 from .hadamard_gaussian_likelihood import HadamardGaussianLikelihood
 from .hadamard_qexponential_likelihood import HadamardQExponentialLikelihood
-from .legacy_qexponential_likelihood import (
-    _LegacyQExponentialLikelihoodBase,
-    LegacyQExponentialLikelihood,
-    LegacyQExponentialLikelihoodWithMissingObs,
-    LegacyFixedNoiseQExponentialLikelihood,
-    LegacyQExponentialDirichletClassificationLikelihood,
-)
-from .legacy_hadamard_qexponential_likelihood import LegacyHadamardQExponentialLikelihood
 from .laplace_likelihood import LaplaceLikelihood
 from .likelihood import _OneDimensionalLikelihood, Likelihood
 from .likelihood_list import LikelihoodList
@@ -43,12 +37,6 @@ from .multitask_qexponential_likelihood import (
     MultitaskFixedNoiseQExponentialLikelihood,
     MultitaskQExponentialDirichletClassificationLikelihood,
 )
-from .legacy_multitask_qexponential_likelihood import (
-    _LegacyMultitaskQExponentialLikelihoodBase,
-    LegacyMultitaskQExponentialLikelihood,
-    LegacyMultitaskFixedNoiseQExponentialLikelihood,
-    LegacyMultitaskQExponentialDirichletClassificationLikelihood,
-)
 from .negative_binomial_likelihood import NegativeBinomialLikelihood
 from .noise_models import HeteroskedasticNoise
 from .poisson_likelihood import PoissonLikelihood
@@ -61,8 +49,6 @@ __all__ = [
     "_OneDimensionalLikelihood",
     "_MultitaskGaussianLikelihoodBase",
     "_MultitaskQExponentialLikelihoodBase",
-    "_LegacyQExponentialLikelihoodBase",
-    "_LegacyMultitaskQExponentialLikelihoodBase",
     "BernoulliLikelihood",
     "BetaLikelihood",
     "DirichletClassificationLikelihood",
@@ -77,14 +63,6 @@ __all__ = [
     "HadamardQExponentialLikelihood",
     "HeteroskedasticNoise",
     "LaplaceLikelihood",
-    "LegacyQExponentialLikelihood",
-    "LegacyQExponentialLikelihoodWithMissingObs",
-    "LegacyFixedNoiseQExponentialLikelihood",
-    "LegacyQExponentialDirichletClassificationLikelihood",
-    "LegacyHadamardQExponentialLikelihood",
-    "LegacyMultitaskQExponentialLikelihood",
-    "LegacyMultitaskFixedNoiseQExponentialLikelihood",
-    "LegacyMultitaskQExponentialDirichletClassificationLikelihood",
     "Likelihood",
     "LikelihoodList",
     "MultitaskGaussianLikelihood",
@@ -98,3 +76,18 @@ __all__ = [
     "SoftmaxLikelihood",
     "StudentTLikelihood",
 ]
+
+# The Legacy-prefixed names of the QPyTorch 0.3 development versions; the legacy Q-EP is in qpytorch.legacy.
+__getattr__ = moved_to_legacy(
+    __name__,
+    (
+        "LegacyQExponentialLikelihood",
+        "LegacyQExponentialLikelihoodWithMissingObs",
+        "LegacyFixedNoiseQExponentialLikelihood",
+        "LegacyQExponentialDirichletClassificationLikelihood",
+        "LegacyHadamardQExponentialLikelihood",
+        "LegacyMultitaskQExponentialLikelihood",
+        "LegacyMultitaskFixedNoiseQExponentialLikelihood",
+        "LegacyMultitaskQExponentialDirichletClassificationLikelihood",
+    ),
+)

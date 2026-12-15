@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..legacy._namespace import moved_to_legacy
+
 from gpytorch.priors.horseshoe_prior import HorseshoePrior
 from gpytorch.priors.lkj_prior import LKJCholeskyFactorPrior, LKJCovariancePrior, LKJPrior
 from gpytorch.priors.prior import Prior
@@ -15,7 +17,6 @@ from gpytorch.priors.torch_priors import (
     NormalPrior,
     UniformPrior,
 )
-from .legacy_qep_priors import LegacyMultivariateQExponentialPrior, LegacyQExponentialPrior
 from .qep_priors import (
     MultivariateQExponentialPrior,
     QExponentialPrior,
@@ -38,10 +39,17 @@ __all__ = [
     "MultivariateQExponentialPrior",
     "NormalPrior",
     "QExponentialPrior",
-    "LegacyQExponentialPrior",
-    "LegacyMultivariateQExponentialPrior",
     "SmoothedBoxPrior",
     "UniformPrior",
     # "InverseWishartPrior",
     # "WishartPrior",
 ]
+
+# The Legacy-prefixed names of the QPyTorch 0.3 development versions; the legacy Q-EP is in qpytorch.legacy.
+__getattr__ = moved_to_legacy(
+    __name__,
+    (
+        "LegacyQExponentialPrior",
+        "LegacyMultivariateQExponentialPrior",
+    ),
+)

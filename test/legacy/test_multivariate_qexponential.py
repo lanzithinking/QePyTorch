@@ -12,7 +12,7 @@ from linear_operator import to_linear_operator
 from linear_operator.operators import DenseLinearOperator, DiagLinearOperator, LinearOperator, RootLinearOperator
 from torch.distributions import MultivariateNormal as TMultivariateNormal
 
-from qpytorch.distributions import LegacyMultivariateQExponential as MultivariateQExponential
+from qpytorch.legacy.distributions import MultivariateQExponential
 from qpytorch.test import BaseTestCase
 from gpytorch.test.utils import least_used_cuda_device
 

@@ -11,13 +11,13 @@ from torch.distributions.utils import _standard_normal, broadcast_all
 
 from gpytorch.distributions.distribution import Distribution
 
-__all__ = ["LegacyQExponential"]
+__all__ = ["QExponential"]
 
 
-class LegacyQExponential(ExponentialFamily, Distribution):
+class QExponential(ExponentialFamily, Distribution):
     r"""
-    **Legacy** univariate q-exponential distribution of QPyTorch v0.2 (Li et al., NeurIPS 2023). It is kept for
-    comparison; the consistent version is :class:`~qpytorch.distributions.QExponential`.
+    **Legacy** univariate q-exponential distribution of QPyTorch v0.2 (Li et al., NeurIPS 2023). The consistent
+    version is :class:`qpytorch.distributions.QExponential`.
 
     Creates a q-exponential distribution parameterized by
     :attr:`loc`, :attr:`scale` and :attr:`power`, with the following density
@@ -31,7 +31,7 @@ class LegacyQExponential(ExponentialFamily, Distribution):
     Example::
 
         >>> # xdoctest: +IGNORE_WANT("non-deterministic")
-        >>> m = LegacyQExponential(torch.tensor([0.0]), torch.tensor([1.0]))
+        >>> m = QExponential(torch.tensor([0.0]), torch.tensor([1.0]))
         >>> m.sample()  # q-exponentially distributed with loc=0, scale=1 and power=2
         tensor([ 0.1046])
 
@@ -81,12 +81,12 @@ class LegacyQExponential(ExponentialFamily, Distribution):
         return lower, upper
 
     def expand(self, batch_shape, _instance=None):
-        new = self._get_checked_instance(LegacyQExponential, _instance)
+        new = self._get_checked_instance(QExponential, _instance)
         batch_shape = torch.Size(batch_shape)
         new.loc = self.loc.expand(batch_shape)
         new.scale = self.scale.expand(batch_shape)
         new.power = self.power
-        super(LegacyQExponential, new).__init__(batch_shape, validate_args=False)
+        super(QExponential, new).__init__(batch_shape, validate_args=False)
         new._validate_args = self._validate_args
         return new
 
@@ -148,7 +148,7 @@ class LegacyQExponential(ExponentialFamily, Distribution):
             return -0.25 * x.pow(2) / y + 0.5 * torch.log(-math.pi / y)
 
 
-@register_kl(LegacyQExponential, LegacyQExponential)
+@register_kl(QExponential, QExponential)
 def _kl_qexponential_qexponential(p, q, exact=False):
     var_ratio = (p.scale / q.scale).pow(2)
     t1 = ((p.loc - q.loc) / q.scale).pow(2)

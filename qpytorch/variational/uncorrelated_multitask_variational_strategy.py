@@ -5,11 +5,10 @@ import warnings
 import torch
 from linear_operator.operators import RootLinearOperator
 
-from ..distributions import (
-    LegacyMultitaskMultivariateQExponential,
-    LegacyMultivariateQExponential,
-    MultitaskMultivariateQExponential,
-    MultivariateQExponential,
+from ..distributions import MultitaskMultivariateQExponential, MultivariateQExponential
+from ..legacy.distributions import (
+    MultitaskMultivariateQExponential as LegacyMultitaskMultivariateQExponential,
+    MultivariateQExponential as LegacyMultivariateQExponential,
 )
 from ..models.exact_prediction_strategies import _prior_kwargs
 from ..module import Module

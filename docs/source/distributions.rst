@@ -11,9 +11,8 @@ Gaussian scale mixture :math:`\mathbf u=\boldsymbol\mu+\mathbf L\mathbf z/\sqrt\
 :math:`\mathbf z\sim\mathcal N(\mathbf 0,\mathbf I)` and a mixing variable :math:`\xi\sim F_q`
 (:obj:`~qpytorch.distributions.QExponentialMixing`) whose law depends only on the power :math:`q\in(0,2]`.
 Its marginals and conditionals stay in the family, so the Q-exponential process (Q-EP) is a genuine stochastic
-process. The legacy q-exponential distributions of QPyTorch v0.2 (Li et al., 2023) are kept for comparison as
-:obj:`~qpytorch.distributions.LegacyQExponential`, :obj:`~qpytorch.distributions.LegacyMultivariateQExponential`
-and :obj:`~qpytorch.distributions.LegacyMultitaskMultivariateQExponential`.
+process. The legacy q-exponential distributions of QPyTorch v0.2 (Li et al., 2023), whose marginals are not of
+the same family, have the same names in :mod:`qpytorch.legacy.distributions`; see :doc:`qpytorch.legacy <legacy>`.
 
 We implement a custom :obj:`~qpytorch.distributions.MultivariateQExponential` that accepts
 :obj:`~linear_operator.operators.LinearOperator` objects for covariance matrices. This allows us to use custom
@@ -135,32 +134,3 @@ MultitaskMultivariateNormal
 
 .. autoclass:: LocalQExponential
    :members:
-
-
-Legacy Q-Exponential Distributions
------------------------------------
-
-:hlmod:`LegacyQExponential`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyQExponential
-   :members:
-   :special-members: __getitem__
-
-
-:hlmod:`LegacyMultivariateQExponential`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyMultivariateQExponential
-   :members:
-   :special-members: __getitem__
-
-
-:hlmod:`LegacyMultitaskMultivariateQExponential`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyMultitaskMultivariateQExponential
-   :members:
-   :special-members: __getitem__
-
-

@@ -15,14 +15,17 @@ from .. import settings
 from ..distributions import (
     Delta,
     Distribution,
-    LegacyMultitaskMultivariateQExponential,
-    LegacyMultivariateQExponential,
     MultitaskMultivariateQExponential,
     MultivariateNormal,
     MultivariateQExponential,
 )
+from ..legacy.distributions import (
+    MultitaskMultivariateQExponential as LegacyMultitaskMultivariateQExponential,
+    MultivariateQExponential as LegacyMultivariateQExponential,
+)
 from ..kernels import Kernel
-from ..likelihoods import GaussianLikelihood, QExponentialLikelihood, _LegacyQExponentialLikelihoodBase
+from ..likelihoods import GaussianLikelihood, QExponentialLikelihood
+from ..legacy.likelihoods import _QExponentialLikelihoodBase as _LegacyQExponentialLikelihoodBase
 from ..means import Mean
 from ..models import ApproximateGP, ApproximateQEP, ExactGP, ExactQEP
 from ..models.exact_prediction_strategies import DefaultPredictionStrategy

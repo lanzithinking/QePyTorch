@@ -8,6 +8,12 @@ qpytorch.variational
 .. currentmodule:: qpytorch.variational
 
 QPyTorch variational strategies are ported from GPyTorch excepted those :hlmod:`highlighted`.
+
+.. note::
+  The variational distributions of the legacy Q-EP of QPyTorch v0.2 (Li et al., 2023) have the same names in
+  :mod:`qpytorch.legacy.variational`; see :doc:`qpytorch.legacy <legacy>`.
+  The variational strategies are shared: they follow the variational distribution they are given.
+
 There are many possible variants of variational/approximate GPs/QEPs.
 QPyTorch makes use of 3 composable objects that make it possible to implement
 most GP/QEP approximations:
@@ -219,38 +225,3 @@ speed and stability.
 
 .. autoclass:: TrilNaturalVariationalDistribution
    :members:
-
-
-Legacy Q-Exponential Variational Distributions
------------------------------------------------
-
-Variational distributions of the legacy Q-EP of QPyTorch v0.2 (Li et al., 2023), kept for comparison.
-
-:hlmod:`LegacyCholeskyVariationalDistribution`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyCholeskyVariationalDistribution
-   :members:
-
-
-:hlmod:`LegacyMeanFieldVariationalDistribution`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyMeanFieldVariationalDistribution
-   :members:
-
-
-:hlmod:`LegacyNaturalVariationalDistribution`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyNaturalVariationalDistribution
-   :members:
-
-
-:hlmod:`LegacyTrilNaturalVariationalDistribution`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyTrilNaturalVariationalDistribution
-   :members:
-
-

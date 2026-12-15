@@ -4,10 +4,10 @@ r"""
 Likelihoods for the **legacy** Q-exponential process (Li et al., NeurIPS 2023).
 
 These classes keep the behaviour of QPyTorch v0.2: the noise and the marginals are
-:class:`~qpytorch.distributions.LegacyQExponential` /
-:class:`~qpytorch.distributions.LegacyMultivariateQExponential` distributions, and the expected
-log-likelihood is the lower bound of v0.2. They are kept for comparison with the consistent Q-EP, which
-the likelihoods without the ``Legacy`` prefix implement.
+:class:`qpytorch.legacy.distributions.QExponential` /
+:class:`qpytorch.legacy.distributions.MultivariateQExponential` distributions, and the expected
+log-likelihood is the lower bound of v0.2. The likelihoods of the same names in :mod:`qpytorch.likelihoods`
+implement the consistent Q-EP.
 """
 
 from __future__ import annotations
@@ -19,34 +19,28 @@ import torch
 from linear_operator.operators import DiagLinearOperator, MaskedLinearOperator
 from torch import Tensor
 
-from .. import settings
-from ..distributions import LegacyMultivariateQExponential, LegacyQExponential
-from .qexponential_likelihood import (
-    _QExponentialLikelihoodBase,
-    FixedNoiseQExponentialLikelihood,
-    QExponentialDirichletClassificationLikelihood,
-    QExponentialLikelihood,
-    QExponentialLikelihoodWithMissingObs,
-)
+from ... import settings
+from ...likelihoods import qexponential_likelihood as consistent
+from ..distributions import MultivariateQExponential, QExponential
 
 __all__ = [
-    "_LegacyQExponentialLikelihoodBase",
-    "LegacyQExponentialLikelihood",
-    "LegacyQExponentialLikelihoodWithMissingObs",
-    "LegacyFixedNoiseQExponentialLikelihood",
-    "LegacyQExponentialDirichletClassificationLikelihood",
+    "_QExponentialLikelihoodBase",
+    "QExponentialLikelihood",
+    "QExponentialLikelihoodWithMissingObs",
+    "FixedNoiseQExponentialLikelihood",
+    "QExponentialDirichletClassificationLikelihood",
 ]
 
 
 def _legacy_class(function_dist: Any) -> type:
     return (
         function_dist.__class__
-        if isinstance(function_dist, LegacyMultivariateQExponential)
-        else LegacyMultivariateQExponential
+        if isinstance(function_dist, MultivariateQExponential)
+        else MultivariateQExponential
     )
 
 
-class _LegacyQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
+class _QExponentialLikelihoodBase(consistent._QExponentialLikelihoodBase):
     """
     Base class for legacy Q-Exponential likelihoods (legacy Q-EP of Li et al., 2023), supporting general
     heteroskedastic noise models. The noise is a legacy q-exponential random variable that is *added* to the
@@ -54,7 +48,7 @@ class _LegacyQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
     """
 
     def expected_log_prob(
-        self, target: Tensor, input: LegacyMultivariateQExponential, *params: Any, **kwargs: Any
+        self, target: Tensor, input: MultivariateQExponential, *params: Any, **kwargs: Any
     ) -> Tensor:
         noise = self._shaped_noise_covar(input.mean.shape, *params, **kwargs).diagonal(dim1=-1, dim2=-2)
         # Potentially reshape the noise to deal with the multitask case
@@ -64,7 +58,7 @@ class _LegacyQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
         nan_policy = settings.observation_nan_policy.value()
         if nan_policy == "mask":
             observed = settings.observation_nan_policy._get_observed(target, input.event_shape)
-            input = LegacyMultivariateQExponential(
+            input = MultivariateQExponential(
                 mean=input.mean[..., observed],
                 covariance_matrix=MaskedLinearOperator(
                     input.lazy_covariance_matrix, observed.reshape(-1), observed.reshape(-1)
@@ -106,12 +100,12 @@ class _LegacyQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
 
         return res
 
-    def forward(self, function_samples: Tensor, *params: Any, **kwargs: Any) -> LegacyQExponential:
+    def forward(self, function_samples: Tensor, *params: Any, **kwargs: Any) -> QExponential:
         noise = self._shaped_noise_covar(function_samples.shape, *params, **kwargs).diagonal(dim1=-1, dim2=-2)
-        return LegacyQExponential(function_samples, noise.sqrt(), self.power)
+        return QExponential(function_samples, noise.sqrt(), self.power)
 
     def log_marginal(
-        self, observations: Tensor, function_dist: LegacyMultivariateQExponential, *params: Any, **kwargs: Any
+        self, observations: Tensor, function_dist: MultivariateQExponential, *params: Any, **kwargs: Any
     ) -> Tensor:
         marginal = self.marginal(function_dist, *params, **kwargs)
 
@@ -119,7 +113,7 @@ class _LegacyQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
         nan_policy = settings.observation_nan_policy.value()
         if nan_policy == "mask":
             observed = settings.observation_nan_policy._get_observed(observations, marginal.event_shape)
-            marginal = LegacyMultivariateQExponential(
+            marginal = MultivariateQExponential(
                 mean=marginal.mean[..., observed],
                 covariance_matrix=MaskedLinearOperator(
                     marginal.lazy_covariance_matrix, observed.reshape(-1), observed.reshape(-1)
@@ -132,7 +126,7 @@ class _LegacyQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
             observations = settings.observation_nan_policy._fill_tensor(observations)
 
         if self.miu:
-            if type(marginal) is LegacyMultivariateQExponential:
+            if type(marginal) is MultivariateQExponential:
                 marginal = marginal.to_data_uncorrelated_dist()
             else:
                 marginal.lazy_covariance_matrix = DiagLinearOperator(
@@ -141,7 +135,7 @@ class _LegacyQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
             res = marginal.log_prob(observations) / marginal.event_shape[0]
         else:
             # We're making everything conditionally independent
-            indep_dist = LegacyQExponential(marginal.mean, marginal.variance.clamp_min(1e-8).sqrt(), marginal.power)
+            indep_dist = QExponential(marginal.mean, marginal.variance.clamp_min(1e-8).sqrt(), marginal.power)
             res = indep_dist.log_prob(observations)
 
         if nan_policy == "fill":
@@ -154,15 +148,15 @@ class _LegacyQExponentialLikelihoodBase(_QExponentialLikelihoodBase):
         return res
 
     def marginal(
-        self, function_dist: LegacyMultivariateQExponential, *params: Any, **kwargs: Any
-    ) -> LegacyMultivariateQExponential:
+        self, function_dist: MultivariateQExponential, *params: Any, **kwargs: Any
+    ) -> MultivariateQExponential:
         mean, covar = function_dist.mean, function_dist.lazy_covariance_matrix
         noise_covar = self._shaped_noise_covar(mean.shape, *params, **kwargs)
         full_covar = covar + noise_covar
         return _legacy_class(function_dist)(mean, full_covar, self.power)
 
 
-class LegacyQExponentialLikelihood(QExponentialLikelihood, _LegacyQExponentialLikelihoodBase):
+class QExponentialLikelihood(consistent.QExponentialLikelihood, _QExponentialLikelihoodBase):
     r"""
     The standard likelihood for regression with the **legacy** Q-EP (Li et al., 2023).
     Assumes a standard homoskedastic noise model:
@@ -171,7 +165,7 @@ class LegacyQExponentialLikelihood(QExponentialLikelihood, _LegacyQExponentialLi
         p(y \mid f) = f + \epsilon, \quad \epsilon \sim \textrm{legacy q-ED} (0, \sigma^2)
 
     where :math:`\sigma^2` is a noise parameter. The marginal :math:`p(\mathbf y)` is taken to be a
-    :class:`~qpytorch.distributions.LegacyMultivariateQExponential`, and the expected log-likelihood is the
+    :class:`qpytorch.legacy.distributions.MultivariateQExponential`, and the expected log-likelihood is the
     lower bound used in QPyTorch v0.2.
 
     .. note::
@@ -186,19 +180,17 @@ class LegacyQExponentialLikelihood(QExponentialLikelihood, _LegacyQExponentialLi
     """
 
 
-class LegacyQExponentialLikelihoodWithMissingObs(
-    QExponentialLikelihoodWithMissingObs, _LegacyQExponentialLikelihoodBase
-):
+class QExponentialLikelihoodWithMissingObs(consistent.QExponentialLikelihoodWithMissingObs, _QExponentialLikelihoodBase):
     r"""
     The legacy Q-EP likelihood for regression with support for missing values (deprecated in favor of
-    :class:`qpytorch.settings.observation_nan_policy`). See :class:`LegacyQExponentialLikelihood`.
+    :class:`qpytorch.settings.observation_nan_policy`). See :class:`QExponentialLikelihood`.
     """
 
 
-class LegacyFixedNoiseQExponentialLikelihood(FixedNoiseQExponentialLikelihood, _LegacyQExponentialLikelihoodBase):
+class FixedNoiseQExponentialLikelihood(consistent.FixedNoiseQExponentialLikelihood, _QExponentialLikelihoodBase):
     r"""
     A legacy Q-EP likelihood (Li et al., 2023) that assumes fixed heteroscedastic noise.
-    See :class:`~qpytorch.likelihoods.FixedNoiseQExponentialLikelihood` for the arguments.
+    See :class:`qpytorch.likelihoods.FixedNoiseQExponentialLikelihood` for the arguments.
 
     :param noise: Known observation noise (variance) for each training example.
     :param learn_additional_noise: Set to true if you additionally want to learn added diagonal noise.
@@ -207,11 +199,11 @@ class LegacyFixedNoiseQExponentialLikelihood(FixedNoiseQExponentialLikelihood, _
     """
 
 
-class LegacyQExponentialDirichletClassificationLikelihood(
-    QExponentialDirichletClassificationLikelihood, _LegacyQExponentialLikelihoodBase
+class QExponentialDirichletClassificationLikelihood(
+    consistent.QExponentialDirichletClassificationLikelihood, _QExponentialLikelihoodBase
 ):
     r"""
     A legacy Q-EP classification likelihood that treats the labels as regression targets with fixed
     heteroscedastic noise (Milios et al., NeurIPS 2018). See
-    :class:`~qpytorch.likelihoods.QExponentialDirichletClassificationLikelihood` for the arguments.
+    :class:`qpytorch.likelihoods.QExponentialDirichletClassificationLikelihood` for the arguments.
     """

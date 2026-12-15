@@ -22,7 +22,7 @@ class QExponentialPrior(Prior, QExponential):
 
     where mu is the location and sigma is the scale (the univariate consistent q-exponential, i.e. exponential power,
     distribution :class:`~qpytorch.distributions.QExponential`). The legacy prior is
-    :class:`~qpytorch.priors.LegacyQExponentialPrior`.
+    :class:`qpytorch.legacy.priors.QExponentialPrior`.
     """
 
     def __init__(self, loc, scale, power=torch.tensor(1.0), validate_args=False, transform=None):
@@ -43,7 +43,7 @@ class MultivariateQExponentialPrior(Prior, MultivariateQExponential):
 
     where mu is the mean, Sigma > 0 is the (scale) covariance matrix and xi ~ F_q is the mixing variable
     (:class:`~qpytorch.distributions.MultivariateQExponential`). The legacy prior is
-    :class:`~qpytorch.priors.LegacyMultivariateQExponentialPrior`.
+    :class:`qpytorch.legacy.priors.MultivariateQExponentialPrior`.
     """
 
     def __init__(

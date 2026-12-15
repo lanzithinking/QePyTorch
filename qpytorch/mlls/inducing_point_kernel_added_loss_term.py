@@ -12,8 +12,8 @@ from ..likelihoods import (
     MultitaskGaussianLikelihood,
     MultitaskQExponentialLikelihood,
     QExponentialLikelihood,
-    _LegacyQExponentialLikelihoodBase,
 )
+from ..legacy.likelihoods import _QExponentialLikelihoodBase as _LegacyQExponentialLikelihoodBase
 from gpytorch.mlls.added_loss_term import AddedLossTerm
 
 

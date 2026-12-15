@@ -49,7 +49,7 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
 
     and for :math:`N=1` it is exactly the q-exponential density :math:`\propto e^{-|u-\mu|^q/(2C)^{q/2}}`.
     Unlike the legacy q-exponential distribution
-    (:class:`~qpytorch.distributions.LegacyMultivariateQExponential`, Li et al., 2023), this family is
+    (:class:`qpytorch.legacy.distributions.MultivariateQExponential`, Li et al., 2023), this family is
     consistent (Kano, 1994): its marginals are again consistent q-exponential with the sub-matrices of
     :math:`\mathbf C`, so it defines a genuine stochastic process, the consistent Q-EP. It requires
     :math:`0<q\le 2`; :math:`q=2` is the Gaussian.

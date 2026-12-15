@@ -7,7 +7,8 @@ from typing import Union
 import torch
 from torch import Tensor
 
-from ..distributions import LegacyMultivariateQExponential, MultivariateNormal, MultivariateQExponential
+from ..distributions import MultivariateNormal, MultivariateQExponential
+from ..legacy.distributions import MultivariateQExponential as LegacyMultivariateQExponential
 from ..distributions.qexponential_mixing import log_M
 from .exact_marginal_log_likelihood import ExactMarginalLogLikelihood
 

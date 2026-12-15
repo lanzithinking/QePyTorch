@@ -11,12 +11,14 @@ from torch import LongTensor, Tensor
 
 from .. import settings
 from ..distributions import (
-    LegacyMultitaskMultivariateQExponential,
-    LegacyMultivariateQExponential,
     MultitaskMultivariateNormal,
     MultitaskMultivariateQExponential,
     MultivariateNormal,
     MultivariateQExponential,
+)
+from ..legacy.distributions import (
+    MultitaskMultivariateQExponential as LegacyMultitaskMultivariateQExponential,
+    MultivariateQExponential as LegacyMultivariateQExponential,
 )
 from ..models.exact_prediction_strategies import _prior_kwargs
 from ..module import Module

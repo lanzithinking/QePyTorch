@@ -11,7 +11,8 @@ from torch import Tensor
 from torch.autograd.function import FunctionCtx
 
 from .. import settings
-from ..distributions import Delta, Distribution, LegacyMultivariateQExponential, MultivariateNormal, MultivariateQExponential
+from ..distributions import Delta, Distribution, MultivariateNormal, MultivariateQExponential
+from ..legacy.distributions import MultivariateQExponential as LegacyMultivariateQExponential
 from ..module import Module
 from gpytorch.utils.memoize import cached
 from ._variational_strategy import _VariationalStrategy

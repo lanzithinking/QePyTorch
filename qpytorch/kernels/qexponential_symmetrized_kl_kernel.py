@@ -153,7 +153,7 @@ class QExponentialSymmetrizedKLKernel(DistributionalInputKernel):
     :class:`~gpytorch.kernels.GaussianSymmetrizedKLKernel`.
 
     The kernel of the legacy Q-EP (QPyTorch v0.2), based on an approximate divergence, is
-    :class:`~qpytorch.kernels.LegacyQExponentialSymmetrizedKLKernel`.
+    :class:`qpytorch.legacy.kernels.QExponentialSymmetrizedKLKernel`.
 
     Original citation is Moreno et al, '04
     (https://papers.nips.cc/paper/2351-a-kullback-leibler-divergence-based-kernel-for-svm-\

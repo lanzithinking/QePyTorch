@@ -107,7 +107,7 @@ class TestLegacyMultitaskStrategy(BaseTestCase, unittest.TestCase):
         class Model(qpytorch.models.ApproximateQEP):
             def __init__(self, interleaved):
                 power = torch.tensor(1.0)
-                vd = qpytorch.variational.LegacyCholeskyVariationalDistribution(
+                vd = qpytorch.legacy.variational.CholeskyVariationalDistribution(
                     8, batch_shape=torch.Size([2]), power=power
                 )
                 strategy = qpytorch.variational.MultitaskVariationalStrategy(self, torch.rand(8, 1), vd)
@@ -118,12 +118,12 @@ class TestLegacyMultitaskStrategy(BaseTestCase, unittest.TestCase):
 
             def forward(self, x):
                 mean, covar = self.mean_module(x), self.covar_module(x)
-                return qpytorch.distributions.LegacyMultitaskMultivariateQExponential(
+                return qpytorch.legacy.distributions.MultitaskMultivariateQExponential(
                     mean.mT, BlockDiagLinearOperator(covar), power=self.power, interleaved=False
                 )
 
         out = Model(False)(torch.rand(5, 1))
-        self.assertIsInstance(out, qpytorch.distributions.LegacyMultitaskMultivariateQExponential)
+        self.assertIsInstance(out, qpytorch.legacy.distributions.MultitaskMultivariateQExponential)
         self.assertEqual(out.mean.shape, torch.Size([5, 2]))
 
 

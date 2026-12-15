@@ -13,13 +13,10 @@ from torch import Tensor
 from torch.distributions import Distribution as _Distribution
 
 from .. import settings
-from ..distributions import (
-    base_distributions,
-    LegacyMultivariateQExponential,
-    LegacyQExponential,
-    MultivariateNormal,
-    MultivariateQExponential,
-    QExponential,
+from ..distributions import base_distributions, MultivariateNormal, MultivariateQExponential, QExponential
+from ..legacy.distributions import (
+    MultivariateQExponential as LegacyMultivariateQExponential,
+    QExponential as LegacyQExponential,
 )
 from ..module import Module
 from ..utils.quadrature import QExponentialQuadrature1D
@@ -32,7 +29,7 @@ def _independent_marginals(function_dist: _Distribution) -> _Distribution:
     variance). For a consistent :class:`~qpytorch.distributions.MultivariateQExponential` they are
     :class:`~qpytorch.distributions.QExponential` distributions with the same (possibly tilted) mixing law, which
     are the exact marginals; for the legacy q-exponential distribution they are
-    :class:`~qpytorch.distributions.LegacyQExponential` distributions (as in QPyTorch v0.2).
+    :class:`qpytorch.legacy.distributions.QExponential` distributions (as in QPyTorch v0.2).
     """
     if isinstance(function_dist, MultivariateQExponential):
         return function_dist.to_marginal_dist()

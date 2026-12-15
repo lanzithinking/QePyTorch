@@ -9,8 +9,7 @@ import unittest
 import torch
 from linear_operator.operators import DiagLinearOperator, KroneckerProductLinearOperator
 
-from qpytorch.distributions import LegacyMultitaskMultivariateQExponential as MultitaskMultivariateQExponential
-from qpytorch.distributions import LegacyMultivariateQExponential as MultivariateQExponential
+from qpytorch.legacy.distributions import MultitaskMultivariateQExponential, MultivariateQExponential
 from qpytorch.test import BaseTestCase
 from gpytorch.test.utils import least_used_cuda_device
 
@@ -502,7 +501,7 @@ class TestLegacyMultiTaskMultivariateQExponential(BaseTestCase, unittest.TestCas
         power = torch.tensor(1.)
         dist = MultitaskMultivariateQExponential(mean, covar, power)
         dist_repr = str(dist)
-        self.assertEqual(dist_repr, "LegacyMultitaskMultivariateQExponential(mean shape: torch.Size([5, 2, 3]))")
+        self.assertEqual(dist_repr, "legacy MultitaskMultivariateQExponential(mean shape: torch.Size([5, 2, 3]))")
 
 
 if __name__ == "__main__":

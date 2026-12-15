@@ -5,7 +5,8 @@ from __future__ import annotations
 import torch
 
 from ... import settings
-from ...distributions import LegacyMultitaskMultivariateQExponential, MultitaskMultivariateQExponential
+from ...distributions import MultitaskMultivariateQExponential
+from ...legacy.distributions import MultitaskMultivariateQExponential as LegacyMultitaskMultivariateQExponential
 from ..approximate_qep import ApproximateQEP
 from .deep_qep import _to_multitask, DeepQEP, DeepQEPLayer
 

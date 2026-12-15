@@ -24,12 +24,14 @@ from ._variational_strategy import _VariationalStrategy
 from .cholesky_variational_distribution import CholeskyVariationalDistribution
 
 from ..distributions import (
-    LegacyMultitaskMultivariateQExponential,
-    LegacyMultivariateQExponential,
     MultitaskMultivariateNormal,
     MultitaskMultivariateQExponential,
     MultivariateNormal,
     MultivariateQExponential,
+)
+from ..legacy.distributions import (
+    MultitaskMultivariateQExponential as LegacyMultitaskMultivariateQExponential,
+    MultivariateQExponential as LegacyMultivariateQExponential,
 )
 from ..models.exact_prediction_strategies import _prior_kwargs
 from ..models import ApproximateGP, ApproximateQEP

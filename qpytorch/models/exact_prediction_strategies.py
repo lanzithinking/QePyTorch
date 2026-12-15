@@ -23,12 +23,10 @@ from linear_operator.utils.interpolation import left_interp, left_t_interp
 from torch import Tensor
 
 from .. import settings
-from ..distributions import (
-    LegacyMultitaskMultivariateQExponential,
-    LegacyMultivariateQExponential,
-    MultitaskMultivariateNormal,
-    MultitaskMultivariateQExponential,
-    MultivariateQExponential,
+from ..distributions import MultitaskMultivariateNormal, MultitaskMultivariateQExponential, MultivariateQExponential
+from ..legacy.distributions import (
+    MultitaskMultivariateQExponential as LegacyMultitaskMultivariateQExponential,
+    MultivariateQExponential as LegacyMultivariateQExponential,
 )
 from ..lazy import LazyEvaluatedKernelTensor
 from gpytorch.utils.memoize import add_to_cache, cached, clear_cache_hook, pop_from_cache
@@ -41,7 +39,7 @@ def _prior_kwargs(dist):
     r"""
     The keyword arguments that rebuild the law of `dist` from a mean and a covariance: the mixing law (power and
     tilt) of a consistent :class:`~qpytorch.distributions.MultivariateQExponential`, the power of a
-    :class:`~qpytorch.distributions.LegacyMultivariateQExponential`, nothing for a Gaussian.
+    :class:`qpytorch.legacy.distributions.MultivariateQExponential`, nothing for a Gaussian.
     """
     if isinstance(dist, MultivariateQExponential):
         return dist.mixing_kwargs

@@ -5,10 +5,12 @@ import unittest
 
 import torch
 
-from qpytorch.distributions import LegacyMultivariateQExponential, MultivariateNormal, MultivariateQExponential
+from qpytorch.distributions import MultivariateNormal, MultivariateQExponential
 from qpytorch.kernels import ScaleKernel, RBFKernel
 from gpytorch.likelihoods import GaussianLikelihood
-from qpytorch.likelihoods import LegacyQExponentialLikelihood, QExponentialLikelihood
+from qpytorch.legacy.distributions import MultivariateQExponential as LegacyMultivariateQExponential
+from qpytorch.legacy.likelihoods import QExponentialLikelihood as LegacyQExponentialLikelihood
+from qpytorch.likelihoods import QExponentialLikelihood
 from qpytorch.means import ConstantMean
 from gpytorch.models import ExactGP
 from qpytorch.models import ExactQEP

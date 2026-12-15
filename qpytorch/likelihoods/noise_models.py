@@ -12,7 +12,8 @@ from torch.nn import Parameter
 
 from .. import settings
 from ..constraints import GreaterThan
-from ..distributions import LegacyMultivariateQExponential, MultivariateNormal, MultivariateQExponential
+from ..distributions import MultivariateNormal, MultivariateQExponential
+from ..legacy.distributions import MultivariateQExponential as LegacyMultivariateQExponential
 from ..module import Module
 from ..utils.warnings import NumericalWarning
 

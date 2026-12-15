@@ -26,7 +26,8 @@ from gpytorch import settings
 from ._variational_strategy import _VariationalStrategy
 from .cholesky_variational_distribution import CholeskyVariationalDistribution
 
-from ..distributions import LegacyMultivariateQExponential, MultivariateNormal, MultivariateQExponential
+from ..distributions import MultivariateNormal, MultivariateQExponential
+from ..legacy.distributions import MultivariateQExponential as LegacyMultivariateQExponential
 from ..models.exact_prediction_strategies import _prior_kwargs
 from ..models import ApproximateGP, ApproximateQEP
 from gpytorch.settings import _linalg_dtype_cholesky, trace_mode

@@ -13,11 +13,10 @@ from torch import Tensor
 from gpytorch.distributions import Distribution
 
 from .. import settings
-from ..distributions import (
-    LegacyMultitaskMultivariateQExponential,
-    LegacyMultivariateQExponential,
-    MultitaskMultivariateQExponential,
-    MultivariateQExponential,
+from ..distributions import MultitaskMultivariateQExponential, MultivariateQExponential
+from ..legacy.distributions import (
+    MultitaskMultivariateQExponential as LegacyMultitaskMultivariateQExponential,
+    MultivariateQExponential as LegacyMultivariateQExponential,
 )
 
 _QEP_DISTS = (MultivariateQExponential, LegacyMultivariateQExponential)

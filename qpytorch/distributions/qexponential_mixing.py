@@ -109,7 +109,7 @@ def _check_power(power: Tensor) -> None:
         raise ValueError(
             f"The consistent q-exponential distribution requires 0 < power <= 2 (got power={q}). "
             "No consistent elliptical family has q > 2; use the legacy distributions "
-            "(e.g. qpytorch.distributions.LegacyMultivariateQExponential) for q > 2."
+            "(e.g. qpytorch.legacy.distributions.MultivariateQExponential) for q > 2."
         )
 
 

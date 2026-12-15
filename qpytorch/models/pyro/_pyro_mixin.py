@@ -12,9 +12,13 @@ def _marginal_function_dist(function_dist):
     The (independent) univariate marginals of `function_dist`, as a Pyro distribution: Normal for a
     MultivariateNormal, :class:`~qpytorch.distributions.QExponential` (with the mixing law, including any tilt, of
     `function_dist`) for a consistent MultivariateQExponential, and
-    :class:`~qpytorch.distributions.LegacyQExponential` for a legacy one.
+    :class:`qpytorch.legacy.distributions.QExponential` for a legacy one.
     """
-    from ...distributions import LegacyMultivariateQExponential, LegacyQExponential, MultivariateQExponential
+    from ...distributions import MultivariateQExponential
+    from ...legacy.distributions import (
+        MultivariateQExponential as LegacyMultivariateQExponential,
+        QExponential as LegacyQExponential,
+    )
 
     num_event_dims = len(function_dist.event_shape) - 1
     if isinstance(function_dist, MultivariateQExponential):

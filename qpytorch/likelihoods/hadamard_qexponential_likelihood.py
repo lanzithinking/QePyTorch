@@ -39,7 +39,7 @@ class HadamardQExponentialLikelihood(_QExponentialLikelihoodBase):
     Likelihood for input-wise homoskedastic and task-wise heteroskedastic noise,
     i.e. we learn a different (constant) noise level for each fidelity. The noise shares the mixing variable of
     the consistent Q-EP (see :class:`~qpytorch.likelihoods.QExponentialLikelihood`); the legacy version is
-    :class:`~qpytorch.likelihoods.LegacyHadamardQExponentialLikelihood`.
+    :class:`qpytorch.legacy.likelihoods.HadamardQExponentialLikelihood`.
 
     Args:
         num_of_tasks: Number of tasks in the multi-output GP.

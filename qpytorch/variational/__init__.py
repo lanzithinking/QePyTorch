@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..legacy._namespace import moved_to_legacy
+
 from ._variational_distribution import _VariationalDistribution
 from ._variational_strategy import _VariationalStrategy
 from .additive_grid_interpolation_variational_strategy import AdditiveGridInterpolationVariationalStrategy
@@ -15,12 +17,6 @@ from .independent_multitask_variational_strategy import (
     # MultitaskVariationalStrategy,
 )
 from .large_batch_variational_strategy import LargeBatchVariationalStrategy
-from .legacy_variational_distribution import (
-    LegacyCholeskyVariationalDistribution,
-    LegacyMeanFieldVariationalDistribution,
-    LegacyNaturalVariationalDistribution,
-    LegacyTrilNaturalVariationalDistribution,
-)
 from .lmc_variational_strategy import LMCVariationalStrategy
 from .multitask_variational_strategy import MultitaskVariationalStrategy
 from .mean_field_variational_distribution import MeanFieldVariationalDistribution
@@ -53,9 +49,16 @@ __all__ = [
     "_NaturalVariationalDistribution",
     "NaturalVariationalDistribution",
     "TrilNaturalVariationalDistribution",
-    "LegacyCholeskyVariationalDistribution",
-    "LegacyMeanFieldVariationalDistribution",
-    "LegacyNaturalVariationalDistribution",
-    "LegacyTrilNaturalVariationalDistribution",
     "NNVariationalStrategy",
 ]
+
+# The Legacy-prefixed names of the QPyTorch 0.3 development versions; the legacy Q-EP is in qpytorch.legacy.
+__getattr__ = moved_to_legacy(
+    __name__,
+    (
+        "LegacyCholeskyVariationalDistribution",
+        "LegacyMeanFieldVariationalDistribution",
+        "LegacyNaturalVariationalDistribution",
+        "LegacyTrilNaturalVariationalDistribution",
+    ),
+)

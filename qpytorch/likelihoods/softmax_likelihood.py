@@ -9,12 +9,10 @@ import torch
 from torch import Tensor
 from torch.distributions import Categorical, Distribution
 
-from ..distributions import (
-    base_distributions,
-    LegacyMultitaskMultivariateQExponential,
-    LegacyMultivariateQExponential,
-    MultitaskMultivariateNormal,
-    MultitaskMultivariateQExponential,
+from ..distributions import base_distributions, MultitaskMultivariateNormal, MultitaskMultivariateQExponential
+from ..legacy.distributions import (
+    MultitaskMultivariateQExponential as LegacyMultitaskMultivariateQExponential,
+    MultivariateQExponential as LegacyMultivariateQExponential,
 )
 from ..priors import Prior
 from .likelihood import Likelihood

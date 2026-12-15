@@ -8,7 +8,7 @@ parameter constraints and priors, and saving and loading models.
 Before checking these out, you may want to check out the `introduction to Q-Exponential Process`_ and
 our `simple QEP regression tutorial`_ that details the anatomy of a QPyTorch model.
 The `Legacy vs consistent QEPs`_ tutorial explains how the consistent QEP of QPyTorch v0.3 differs from the
-legacy QEP of v0.2 (available as the ``Legacy``-prefixed classes).
+legacy QEP of v0.2 (available in ``qpytorch.legacy``).
 
 * Check out our `Tutorial on Hyperparameters`_ for information on things like raw versus actual
   parameters, constraints, priors and more.

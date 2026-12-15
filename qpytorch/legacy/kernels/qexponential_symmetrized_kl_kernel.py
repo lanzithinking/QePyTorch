@@ -45,11 +45,11 @@ def _legacy_symmetrized_kl(dist1, dist2, eps=1e-8, **kwargs):
     return symmetrized_kl.sum(-1).transpose(-1, -2)
 
 
-class LegacyQExponentialSymmetrizedKLKernel(DistributionalInputKernel):
+class QExponentialSymmetrizedKLKernel(DistributionalInputKernel):
     r"""
     Computes a kernel based on the (approximate) symmetrized KL divergence, assuming that two **legacy**
     q-exponential distributions (Li et al., 2023) are inputted (as in QPyTorch v0.2; the consistent version is
-    :class:`~qpytorch.kernels.QExponentialSymmetrizedKLKernel`). Inputs are assumed to be `batch x N x 2d` tensors where `d` is the
+    :class:`qpytorch.kernels.QExponentialSymmetrizedKLKernel`). Inputs are assumed to be `batch x N x 2d` tensors where `d` is the
     dimension of the distribution. The first `d` dimensions are the mean parameters of the
     `batch x N` distributions, while the second `d` dimensions are the log variances.
 
@@ -61,4 +61,4 @@ class LegacyQExponentialSymmetrizedKLKernel(DistributionalInputKernel):
 
     def __init__(self, **kwargs):
         distance_function = lambda dist1, dist2: _legacy_symmetrized_kl(dist1, dist2, **kwargs)
-        super(LegacyQExponentialSymmetrizedKLKernel, self).__init__(distance_function=distance_function, **kwargs)
+        super(QExponentialSymmetrizedKLKernel, self).__init__(distance_function=distance_function, **kwargs)

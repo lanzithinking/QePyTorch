@@ -13,7 +13,7 @@ Gaussian given one mixing variable :math:`\xi\sim F_q`,
 so that :math:`\boldsymbol\epsilon` is marginally a consistent q-exponential vector and the observations
 :math:`\mathbf y=f(\mathbf x)+\boldsymbol\epsilon` follow exactly :math:`\textrm{q-ED}(\boldsymbol\mu,\mathbf C
 +\boldsymbol\Sigma)` (with the tilt of the latent function, if any). The likelihoods of the legacy Q-EP
-(Li et al., 2023) are in :mod:`qpytorch.likelihoods.legacy_qexponential_likelihood`.
+(Li et al., 2023) are in :mod:`qpytorch.legacy.likelihoods`.
 """
 
 from __future__ import annotations
@@ -340,7 +340,7 @@ class QExponentialLikelihood(_QExponentialLikelihoodBase):
         QExponentialLikelihood has an analytic marginal distribution: if :math:`\mathbf f\sim\textrm{q-ED}
         (\boldsymbol\mu,\mathbf C;\nu,\rho)` then :math:`\mathbf y\sim\textrm{q-ED}(\boldsymbol\mu,\mathbf C+\sigma^2
         \mathbf I;\nu,\rho)` exactly. The legacy version is
-        :class:`~qpytorch.likelihoods.LegacyQExponentialLikelihood`.
+        :class:`qpytorch.legacy.likelihoods.QExponentialLikelihood`.
 
     :param noise_prior: Prior for noise parameter :math:`\sigma^2`.
     :param noise_constraint: Constraint for noise parameter :math:`\sigma^2`.

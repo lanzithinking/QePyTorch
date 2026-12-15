@@ -16,16 +16,17 @@ from torch.distributions import MultivariateNormal as TMultivariateNormal, Chi2
 from torch.distributions.kl import register_kl
 from torch.distributions.utils import _standard_normal, lazy_property
 
-from .. import settings
-from ..utils.warnings import NumericalWarning
+from ... import settings
+from ...distributions.delta import Delta
+from ...utils.warnings import NumericalWarning
 from gpytorch.distributions.distribution import Distribution
 
 
-class LegacyMultivariateQExponential(TMultivariateNormal, Distribution):
+class MultivariateQExponential(TMultivariateNormal, Distribution):
     """
     **Legacy** multivariate q-exponential distribution of QPyTorch v0.2 (Li et al., NeurIPS 2023). Its marginals
-    are not of the same family (it does not define a consistent stochastic process); it is kept for comparison.
-    The consistent version is :class:`~qpytorch.distributions.MultivariateQExponential`.
+    are not of the same family (it does not define a consistent stochastic process). The consistent version is
+    :class:`qpytorch.distributions.MultivariateQExponential`.
 
     Constructs a multivariate q-exponential random variable, based on mean and covariance, whose density is
     
@@ -92,7 +93,7 @@ class LegacyMultivariateQExponential(TMultivariateNormal, Distribution):
 
     @staticmethod
     def _repr_sizes(mean: Tensor, covariance_matrix: Union[Tensor, LinearOperator], power: Tensor = torch.tensor(2.0)) -> str:
-        return f"LegacyMultivariateQExponential(loc: {mean.size()}, scale: {covariance_matrix.size()}, pow: {power.size()})"
+        return f"legacy MultivariateQExponential(loc: {mean.size()}, scale: {covariance_matrix.size()}, pow: {power.size()})"
 
     @property
     def _unbroadcasted_scale_tril(self) -> Tensor:
@@ -109,7 +110,7 @@ class LegacyMultivariateQExponential(TMultivariateNormal, Distribution):
         else:
             self.__unbroadcasted_scale_tril = ust
 
-    def add_jitter(self, noise: float = 1e-4) -> LegacyMultivariateQExponential:
+    def add_jitter(self, noise: float = 1e-4) -> MultivariateQExponential:
         r"""
         Adds a small constant diagonal to the QEP covariance matrix for numerical stability.
 
@@ -149,7 +150,7 @@ class LegacyMultivariateQExponential(TMultivariateNormal, Distribution):
         mean = self.mean
         return mean.sub(std2), mean.add(std2)
 
-    def expand(self, batch_size: torch.Size) -> LegacyMultivariateQExponential:
+    def expand(self, batch_size: torch.Size) -> MultivariateQExponential:
         r"""
         See :py:meth:`torch.distributions.Distribution.expand
         <torch.distributions.distribution.Distribution.expand>`.
@@ -174,19 +175,19 @@ class LegacyMultivariateQExponential(TMultivariateNormal, Distribution):
             new_scale_tril = self.__unbroadcasted_scale_tril.expand(
                 batch_size + self.__unbroadcasted_scale_tril.shape[-2:]
             )
-            super(LegacyMultivariateQExponential, new).__init__(loc=new_loc, scale_tril=new_scale_tril)
+            super(MultivariateQExponential, new).__init__(loc=new_loc, scale_tril=new_scale_tril)
             new.power = self.power
             # Set the covar matrix, since it is always available for QPyTorch QEP.
             new.covariance_matrix = self.covariance_matrix.expand(batch_size + self.covariance_matrix.shape[-2:])
         return new
 
-    def unsqueeze(self, dim: int) -> LegacyMultivariateQExponential:
+    def unsqueeze(self, dim: int) -> MultivariateQExponential:
         r"""
-        Constructs a new LegacyMultivariateQExponential with the batch shape unsqueezed
+        Constructs a new MultivariateQExponential with the batch shape unsqueezed
         by the given dimension.
         For example, if `self.batch_shape = torch.Size([2, 3])` and `dim = 0`, then
-        the returned LegacyMultivariateQExponential will have `batch_shape = torch.Size([1, 2, 3])`.
-        If `dim = -1`, then the returned LegacyMultivariateQExponential will have
+        the returned MultivariateQExponential will have `batch_shape = torch.Size([1, 2, 3])`.
+        If `dim = -1`, then the returned MultivariateQExponential will have
         `batch_shape = torch.Size([2, 3, 1])`.
         """
         if dim > len(self.batch_shape) or dim < -len(self.batch_shape) - 1:
@@ -212,7 +213,7 @@ class LegacyMultivariateQExponential(TMultivariateNormal, Distribution):
             new = self.__new__(type(self))
             new._islazy = False
             new_scale_tril = self.__unbroadcasted_scale_tril.unsqueeze(dim)
-            super(LegacyMultivariateQExponential, new).__init__(loc=new_loc, scale_tril=new_scale_tril)
+            super(MultivariateQExponential, new).__init__(loc=new_loc, scale_tril=new_scale_tril)
             new.power = self.power
             # Set the covar matrix, since it is always available for QPyTorch QEP.
             new.covariance_matrix = self.covariance_matrix.unsqueeze(dim)
@@ -221,8 +222,8 @@ class LegacyMultivariateQExponential(TMultivariateNormal, Distribution):
     def get_base_samples(self, sample_shape: torch.Size = torch.Size(), rescale = False) -> Tensor:
         r"""
         Returns marginally identical but uncorrelated (m.i.u.) standard Q-Exponential samples to be used with
-        :py:meth:`LegacyMultivariateQExponential.rsample(base_samples=base_samples)
-        <qpytorch.distributions.LegacyMultivariateQExponential.rsample>`.
+        :py:meth:`MultivariateQExponential.rsample(base_samples=base_samples)
+        <qpytorch.legacy.distributions.MultivariateQExponential.rsample>`.
 
         :param sample_shape: The number of samples to generate. (Default: `torch.Size([])`.)
         :return: A `*sample_shape x *batch_shape x N` tensor of m.i.u. standard Q-Exponential samples.
@@ -342,7 +343,7 @@ class LegacyMultivariateQExponential(TMultivariateNormal, Distribution):
         shaped batch of reparameterized samples if the distribution parameters
         are batched.
 
-        For the LegacyMultivariateQExponential distribution, this is accomplished through:
+        For the MultivariateQExponential distribution, this is accomplished through:
 
         .. math::
             \boldsymbol \mu + \mathbf L \boldsymbol \epsilon
@@ -442,7 +443,7 @@ class LegacyMultivariateQExponential(TMultivariateNormal, Distribution):
         # self.variance is guaranteed to be positive, because we do clamping.
         return self.variance.sqrt()
 
-    def to_data_uncorrelated_dist(self) -> LegacyMultivariateQExponential:
+    def to_data_uncorrelated_dist(self) -> MultivariateQExponential:
         """
         Convert a `... x N` QEP distribution into a batch of uncorrelated Q-Exponential distributions.
         Essentially, this throws away all covariance information
@@ -488,8 +489,8 @@ class LegacyMultivariateQExponential(TMultivariateNormal, Distribution):
             variance = variance.clamp_min(min_variance)
         return variance
 
-    def __add__(self, other: LegacyMultivariateQExponential) -> LegacyMultivariateQExponential:
-        if isinstance(other, LegacyMultivariateQExponential):
+    def __add__(self, other: MultivariateQExponential) -> MultivariateQExponential:
+        if isinstance(other, MultivariateQExponential):
             return self.__class__(
                 mean=self.mean + other.mean,
                 covariance_matrix=(self.lazy_covariance_matrix + other.lazy_covariance_matrix),
@@ -498,11 +499,11 @@ class LegacyMultivariateQExponential(TMultivariateNormal, Distribution):
         elif isinstance(other, int) or isinstance(other, float):
             return self.__class__(self.mean + other, self.lazy_covariance_matrix, self.power)
         else:
-            raise RuntimeError("Unsupported type {} for addition w/ LegacyMultivariateQExponential".format(type(other)))
+            raise RuntimeError("Unsupported type {} for addition w/ MultivariateQExponential".format(type(other)))
 
-    def __getitem__(self, idx) -> LegacyMultivariateQExponential:
+    def __getitem__(self, idx) -> MultivariateQExponential:
         r"""
-        Constructs a new LegacyMultivariateQExponential that represents a random variable
+        Constructs a new MultivariateQExponential that represents a random variable
         modified by an indexing operation.
 
         The mean and covariance matrix arguments are indexed accordingly.
@@ -541,24 +542,24 @@ class LegacyMultivariateQExponential(TMultivariateNormal, Distribution):
                 new_cov = self.lazy_covariance_matrix[(*rest_idx, last_idx, slice(None, None, None))][..., last_idx]
         return self.__class__(mean=new_mean, covariance_matrix=new_cov, power=self.power)
 
-    def __mul__(self, other: Number) -> LegacyMultivariateQExponential:
+    def __mul__(self, other: Number) -> MultivariateQExponential:
         if not (isinstance(other, int) or isinstance(other, float)):
             raise RuntimeError("Can only multiply by scalars")
         if other == 1:
             return self
         return self.__class__(mean=self.mean * other, covariance_matrix=self.lazy_covariance_matrix * (other**2), power=self.power)
 
-    def __radd__(self, other: LegacyMultivariateQExponential) -> LegacyMultivariateQExponential:
+    def __radd__(self, other: MultivariateQExponential) -> MultivariateQExponential:
         if other == 0:
             return self
         return self.__add__(other)
 
-    def __truediv__(self, other: Number) -> LegacyMultivariateQExponential:
+    def __truediv__(self, other: Number) -> MultivariateQExponential:
         return self.__mul__(1.0 / other)
 
 
-@register_kl(LegacyMultivariateQExponential, LegacyMultivariateQExponential)
-def kl_qep_qep(p_dist: LegacyMultivariateQExponential, q_dist: LegacyMultivariateQExponential, exact: bool = False) -> Tensor:
+@register_kl(MultivariateQExponential, MultivariateQExponential)
+def kl_qep_qep(p_dist: MultivariateQExponential, q_dist: MultivariateQExponential, exact: bool = False) -> Tensor:
     output_shape = torch.broadcast_shapes(p_dist.batch_shape, q_dist.batch_shape)
     if output_shape != p_dist.batch_shape:
         p_dist = p_dist.expand(output_shape)
@@ -586,3 +587,8 @@ def kl_qep_qep(p_dist: LegacyMultivariateQExponential, q_dist: LegacyMultivariat
     res = 0.5 * sum([logdet_q_covar, logdet_p_covar.mul(-1), trace_plus_inv_quad_form**(q_dist.power/2.), -dim**(1 if exact else p_dist.power/2.)])
     if q_dist.power!=2: res +=  dim/2. * sum([-(q_dist.power/2.-1)*torch.log(trace_plus_inv_quad_form), -(p_dist.power/2.-1)*(2./p_dist.power*Chi2(dim).entropy() if exact else -math.log(dim))]) # exact value is intractable; an approximation is provided instead.
     return res
+
+
+@register_kl(Delta, MultivariateQExponential)
+def kl_delta_qep(p_dist: Delta, q_dist: MultivariateQExponential) -> Tensor:
+    return -q_dist.log_prob(p_dist.mean)

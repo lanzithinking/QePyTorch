@@ -11,13 +11,13 @@ from linear_operator.operators import (
     DiagLinearOperator,
 )
 
-from .legacy_multivariate_qexponential import LegacyMultivariateQExponential
+from .multivariate_qexponential import MultivariateQExponential
 
 
-class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
+class MultitaskMultivariateQExponential(MultivariateQExponential):
     """
-    **Legacy** multitask multivariate q-exponential distribution of QPyTorch v0.2 (Li et al., NeurIPS 2023), kept
-    for comparison. The consistent version is :class:`~qpytorch.distributions.MultitaskMultivariateQExponential`.
+    **Legacy** multitask multivariate q-exponential distribution of QPyTorch v0.2 (Li et al., NeurIPS 2023). The
+    consistent version is :class:`qpytorch.distributions.MultitaskMultivariateQExponential`.
 
     Constructs a multi-output multivariate Q-Exponential random variable, based on mean and covariance
     Can be multi-output multivariate, or a batch of multi-output multivariate Q-Exponential
@@ -37,10 +37,10 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
 
     def __init__(self, mean, covariance_matrix, power=torch.tensor(2.0), validate_args=False, interleaved=True):
         if not torch.is_tensor(mean) and not isinstance(mean, LinearOperator):
-            raise RuntimeError("The mean of a LegacyMultitaskMultivariateQExponential must be a Tensor or LinearOperator")
+            raise RuntimeError("The mean of a MultitaskMultivariateQExponential must be a Tensor or LinearOperator")
 
         if not torch.is_tensor(covariance_matrix) and not isinstance(covariance_matrix, LinearOperator):
-            raise RuntimeError("The covariance of a LegacyMultitaskMultivariateQExponential must be a Tensor or LinearOperator")
+            raise RuntimeError("The covariance of a MultitaskMultivariateQExponential must be a Tensor or LinearOperator")
 
         if mean.dim() < 2:
             raise RuntimeError("mean should be a matrix or a batch matrix (batch mode)")
@@ -93,11 +93,11 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
         Reinterpret a batch of multivariate q-exponential distributions as an (uncorrelated) multitask multivariate q-exponential
         distribution.
 
-        :param ~qpytorch.distributions.LegacyMultivariateQExponential batch_qep: The base QEP distribution.
+        :param ~qpytorch.legacy.distributions.MultivariateQExponential batch_qep: The base QEP distribution.
             (This distribution should have at least one batch dimension).
         :param int task_dim: Which batch dimension should be interpreted as the dimension for the independent tasks.
         :returns: the uncorrelated multitask distribution
-        :rtype: qpytorch.distributions.LegacyMultitaskMultivariateQExponential
+        :rtype: qpytorch.legacy.distributions.MultitaskMultivariateQExponential
 
         Example:
             >>> # model is a qpytorch.models.VariationalQEP
@@ -106,11 +106,11 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
             >>> covar_factor = torch.randn(4, 2, 3, 3)
             >>> covar = covar_factor @ covar_factor.transpose(-1, -2)
             >>> power = torch.tensor(1.0)
-            >>> qep = qpytorch.distributions.LegacyMultivariateQExponential(mean, covar, power)
+            >>> qep = qpytorch.legacy.distributions.MultivariateQExponential(mean, covar, power)
             >>> print(qep.event_shape, qep.batch_shape)
             >>> # torch.Size([3]), torch.Size([4, 2])
             >>>
-            >>> mqep = LegacyMultitaskMultivariateQExponential.from_batch_qep(qep, task_dim=-1)
+            >>> mqep = MultitaskMultivariateQExponential.from_batch_qep(qep, task_dim=-1)
             >>> print(mqep.event_shape, mqep.batch_shape)
             >>> # torch.Size([3, 2]), torch.Size([4])
         """
@@ -132,12 +132,12 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
     @classmethod
     def from_uncorrelated_qeps(cls, qeps):
         """
-        Convert an iterable of QEPs into a :obj:`~qpytorch.distributions.LegacyMultitaskMultivariateQExponential`.
+        Convert an iterable of QEPs into a :obj:`~qpytorch.legacy.distributions.MultitaskMultivariateQExponential`.
         The resulting distribution will have ``len(qeps)`` tasks, and the tasks will be uncorrelated.
 
-        :param ~qpytorch.distributions.LegacyMultivariateQExponential qep: The base QEP distributions.
+        :param ~qpytorch.legacy.distributions.MultivariateQExponential qep: The base QEP distributions.
         :returns: the uncorrelated multitask distribution
-        :rtype: qpytorch.distributions.LegacyMultitaskMultivariateQExponential
+        :rtype: qpytorch.legacy.distributions.MultitaskMultivariateQExponential
 
         Example:
             >>> # model is a qpytorch.models.VariationalQEP
@@ -146,20 +146,20 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
             >>> covar_factor = torch.randn(4, 3, 3)
             >>> covar = covar_factor @ covar_factor.transpose(-1, -2)
             >>> power = torch.tensor(1.0)
-            >>> qep1 = qpytorch.distributions.LegacyMultivariateQExponential(mean, covar, power)
+            >>> qep1 = qpytorch.legacy.distributions.MultivariateQExponential(mean, covar, power)
             >>>
             >>> mean = torch.randn(4, 3)
             >>> covar_factor = torch.randn(4, 3, 3)
             >>> covar = covar_factor @ covar_factor.transpose(-1, -2)
-            >>> qep2 = qpytorch.distributions.LegacyMultivariateQExponential(mean, covar, power)
+            >>> qep2 = qpytorch.legacy.distributions.MultivariateQExponential(mean, covar, power)
             >>>
-            >>> mqep = LegacyMultitaskMultivariateQExponential.from_uncorrelated_qeps([qep1, qep2])
+            >>> mqep = MultitaskMultivariateQExponential.from_uncorrelated_qeps([qep1, qep2])
             >>> print(mqep.event_shape, mqep.batch_shape)
             >>> # torch.Size([3, 2]), torch.Size([4])
         """
         if len(qeps) < 2:
-            raise ValueError("Must provide at least 2 QEPs to form a LegacyMultitaskMultivariateQExponential")
-        if any(isinstance(qep, LegacyMultitaskMultivariateQExponential) for qep in qeps):
+            raise ValueError("Must provide at least 2 QEPs to form a MultitaskMultivariateQExponential")
+        if any(isinstance(qep, MultitaskMultivariateQExponential) for qep in qeps):
             raise ValueError("Cannot accept MultitaskMultivariateQExponentials")
         if not all(m.batch_shape == qeps[0].batch_shape for m in qeps[1:]):
             batch_shape = torch.broadcast_shapes(*(m.batch_shape for m in qeps))
@@ -181,13 +181,13 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
     @classmethod
     def from_repeated_qep(cls, qep, num_tasks):
         """
-        Convert a single QEP into a :obj:`~qpytorch.distributions.LegacyMultitaskMultivariateQExponential`,
+        Convert a single QEP into a :obj:`~qpytorch.legacy.distributions.MultitaskMultivariateQExponential`,
         where each task shares the same mean and covariance.
 
-        :param ~qpytorch.distributions.LegacyMultivariateQExponential qep: The base QEP distribution.
+        :param ~qpytorch.legacy.distributions.MultivariateQExponential qep: The base QEP distribution.
         :param int num_tasks: How many tasks to create.
         :returns: the uncorrelated multitask distribution
-        :rtype: qpytorch.distributions.LegacyMultitaskMultivariateQExponential
+        :rtype: qpytorch.legacy.distributions.MultitaskMultivariateQExponential
 
         Example:
             >>> # model is a qpytorch.models.VariationalQEP
@@ -195,11 +195,11 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
             >>> mean = torch.randn(4, 3)
             >>> covar_factor = torch.randn(4, 3, 3)
             >>> covar = covar_factor @ covar_factor.transpose(-1, -2)
-            >>> qep = qpytorch.distributions.LegacyMultivariateQExponential(mean, covar)
+            >>> qep = qpytorch.legacy.distributions.MultivariateQExponential(mean, covar)
             >>> print(qep.event_shape, qep.batch_shape)
             >>> # torch.Size([3]), torch.Size([4])
             >>>
-            >>> mqep = LegacyMultitaskMultivariateQExponential.from_repeated_qep(qep, num_tasks=2)
+            >>> mqep = MultitaskMultivariateQExponential.from_repeated_qep(qep, num_tasks=2)
             >>> print(mqep.event_shape, mqep.batch_shape)
             >>> # torch.Size([3, 2]), torch.Size([4])
         """
@@ -269,7 +269,7 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
         The resulting distribution will have ``len(qeps)`` tasks, and the tasks will be uncorrelated.
 
         :returns: the bached data-uncorrelated QEP
-        :rtype: qpytorch.distributions.LegacyMultivariateQExponential
+        :rtype: qpytorch.legacy.distributions.MultivariateQExponential
         """
         # Create batch distribution where all data are independent, but the tasks are dependent
         full_covar = self.lazy_covariance_matrix
@@ -283,7 +283,7 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
         task_covars = full_covar[
             ..., data_indices + task_indices.unsqueeze(-2), data_indices + task_indices.unsqueeze(-1)
         ]
-        return LegacyMultivariateQExponential(self.mean, to_linear_operator(task_covars).add_jitter(jitter_val=jitter_val), self.power)
+        return MultivariateQExponential(self.mean, to_linear_operator(task_covars).add_jitter(jitter_val=jitter_val), self.power)
     
     # to_data_independent_dist = to_data_uncorrelated_dist # alias to the same function with a more appropriate name
 
@@ -296,16 +296,16 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
             return var.view(new_shape).transpose(-1, -2).contiguous()
         return var.view(self._output_shape)
 
-    def __getitem__(self, idx) -> LegacyMultivariateQExponential:
+    def __getitem__(self, idx) -> MultivariateQExponential:
         """
-        Constructs a new LegacyMultivariateQExponential that represents a random variable
+        Constructs a new MultivariateQExponential that represents a random variable
         modified by an indexing operation.
 
         The mean and covariance matrix arguments are indexed accordingly.
 
         :param Any idx: Index to apply to the mean. The covariance matrix is indexed accordingly.
         :returns: If indices specify a slice for samples and tasks, returns a
-            LegacyMultitaskMultivariateQExponential, else returns a LegacyMultivariateQExponential.
+            MultitaskMultivariateQExponential, else returns a MultivariateQExponential.
         """
 
         # Normalize index to a tuple
@@ -332,7 +332,7 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
         # We now create a covariance matrix appropriate for new_mean
         if len(idx) <= self.mean.dim() - 2:
             # We are only indexing the batch dimensions in this case
-            return LegacyMultitaskMultivariateQExponential(
+            return MultitaskMultivariateQExponential(
                 mean=new_mean,
                 covariance_matrix=self.lazy_covariance_matrix[idx],
                 power=self.power,
@@ -361,7 +361,7 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
                 new_cov = DiagLinearOperator(
                     self.lazy_covariance_matrix.diagonal()[batch_idx + (row_idx * num_cols + col_idx,)]
                 )
-                return LegacyMultivariateQExponential(mean=new_mean, covariance_matrix=new_cov, power=self.power)
+                return MultivariateQExponential(mean=new_mean, covariance_matrix=new_cov, power=self.power)
             elif isinstance(row_idx, int) and isinstance(col_idx, slice):
                 # A block of the covariance matrix
                 row_idx = _normalize_index(row_idx, num_rows)
@@ -372,21 +372,21 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
                     col_idx.step,
                 )
                 new_cov = self.lazy_covariance_matrix[batch_idx + (new_slice, new_slice)]
-                return LegacyMultivariateQExponential(mean=new_mean, covariance_matrix=new_cov, power=self.power)
+                return MultivariateQExponential(mean=new_mean, covariance_matrix=new_cov, power=self.power)
             elif isinstance(row_idx, slice) and isinstance(col_idx, int):
                 # A block of the reversely interleaved covariance matrix
                 row_idx = _normalize_slice(row_idx, num_rows)
                 col_idx = _normalize_index(col_idx, num_cols)
                 new_slice = slice(row_idx.start + col_idx, row_idx.stop * num_cols + col_idx, row_idx.step * num_cols)
                 new_cov = self.lazy_covariance_matrix[batch_idx + (new_slice, new_slice)]
-                return LegacyMultivariateQExponential(mean=new_mean, covariance_matrix=new_cov, power=self.power)
+                return MultivariateQExponential(mean=new_mean, covariance_matrix=new_cov, power=self.power)
             elif (
                 isinstance(row_idx, slice)
                 and isinstance(col_idx, slice)
                 and row_idx == col_idx == slice(None, None, None)
             ):
                 new_cov = self.lazy_covariance_matrix[batch_idx]
-                return LegacyMultitaskMultivariateQExponential(
+                return MultitaskMultivariateQExponential(
                     mean=new_mean,
                     covariance_matrix=new_cov,
                     power=self.power,
@@ -402,21 +402,21 @@ class LegacyMultitaskMultivariateQExponential(LegacyMultivariateQExponential):
                 row_grid, col_grid = torch.meshgrid(row_idx, col_idx, indexing="ij")
                 indices = (row_grid * num_cols + col_grid).reshape(-1)
                 new_cov = self.lazy_covariance_matrix[batch_idx + (indices,)][..., indices]
-                return LegacyMultitaskMultivariateQExponential(
+                return MultitaskMultivariateQExponential(
                     mean=new_mean, covariance_matrix=new_cov, power=self.power, interleaved=self._interleaved, validate_args=False
                 )
             else:
                 # row_idx and col_idx have pairs of indices
                 indices = row_idx * num_cols + col_idx
                 new_cov = self.lazy_covariance_matrix[batch_idx + (indices,)][..., indices]
-                return LegacyMultivariateQExponential(
+                return MultivariateQExponential(
                     mean=new_mean,
                     covariance_matrix=new_cov,
                     power=self.power
                 )
 
     def __repr__(self) -> str:
-        return f"LegacyMultitaskMultivariateQExponential(mean shape: {self._output_shape})"
+        return f"legacy MultitaskMultivariateQExponential(mean shape: {self._output_shape})"
 
 
 def _normalize_index(i: int, dim_size: int) -> int:

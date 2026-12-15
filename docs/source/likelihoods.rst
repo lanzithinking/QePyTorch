@@ -10,6 +10,10 @@ qpytorch.likelihoods
 
 QPyTorch likelihood objects are ported from GPyTorch excepted those :hlmod:`highlighted`.
 
+.. note::
+  The Q-exponential likelihoods of the legacy Q-EP of QPyTorch v0.2 (Li et al., 2023) have the same names in
+  :mod:`qpytorch.legacy.likelihoods`; see :doc:`qpytorch.legacy <legacy>`.
+
 
 Likelihood
 --------------------
@@ -165,52 +169,3 @@ where :math:`t` is the number of output dimensions.)
 
 .. autoclass:: SoftmaxLikelihood
    :members:
-
-
-Legacy Q-Exponential Likelihoods
----------------------------------
-
-Likelihoods of the legacy Q-EP of QPyTorch v0.2 (Li et al., 2023), kept for comparison.
-
-:hlmod:`LegacyQExponentialLikelihood`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyQExponentialLikelihood
-   :members:
-
-
-:hlmod:`LegacyQExponentialLikelihoodWithMissingObs`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyQExponentialLikelihoodWithMissingObs
-   :members:
-
-
-:hlmod:`LegacyFixedNoiseQExponentialLikelihood`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyFixedNoiseQExponentialLikelihood
-   :members:
-
-
-:hlmod:`LegacyQExponentialDirichletClassificationLikelihood`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyQExponentialDirichletClassificationLikelihood
-   :members:
-
-
-:hlmod:`LegacyMultitaskQExponentialLikelihood`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyMultitaskQExponentialLikelihood
-   :members:
-
-
-:hlmod:`LegacyHadamardQExponentialLikelihood`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. autoclass:: LegacyHadamardQExponentialLikelihood
-   :members:
-
-

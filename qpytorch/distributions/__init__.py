@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..legacy._namespace import moved_to_legacy
+
 from gpytorch.distributions.distribution import Distribution
 from gpytorch.distributions.multitask_multivariate_normal import MultitaskMultivariateNormal
 from gpytorch.distributions.multivariate_normal import MultivariateNormal
@@ -12,9 +14,6 @@ from .qexponential import QExponential
 from .multivariate_qexponential import MultivariateQExponential
 from .multitask_multivariate_qexponential import MultitaskMultivariateQExponential
 from .local_qexponential import LocalQExponential
-from .legacy_qexponential import LegacyQExponential
-from .legacy_multivariate_qexponential import LegacyMultivariateQExponential
-from .legacy_multitask_multivariate_qexponential import LegacyMultitaskMultivariateQExponential
 from .delta import Delta
 from .power import Power
 
@@ -38,11 +37,18 @@ __all__ = [
     "QExponentialMixing",
     "LocalQExponential",
     "LogMTable",
-    "LegacyQExponential",
-    "LegacyMultivariateQExponential",
-    "LegacyMultitaskMultivariateQExponential",
     "Power",
     "base_distributions",
     "qexponential_kappa",
     "sample_qexponential_mixing",
 ]
+
+# The Legacy-prefixed names of the QPyTorch 0.3 development versions; the legacy Q-EP is in qpytorch.legacy.
+__getattr__ = moved_to_legacy(
+    __name__,
+    (
+        "LegacyQExponential",
+        "LegacyMultivariateQExponential",
+        "LegacyMultitaskMultivariateQExponential",
+    ),
+)

@@ -40,6 +40,7 @@ QPyTorch's documentation
    priors
    variational
    optim
+   legacy
 
 .. toctree::
    :maxdepth: 1
