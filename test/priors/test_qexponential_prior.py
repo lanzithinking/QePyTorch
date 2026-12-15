@@ -6,10 +6,13 @@ import torch
 
 from qpytorch.distributions import QExponential
 from qpytorch.priors import QExponentialPrior
+from qpytorch.test import BaseTestCase
 from gpytorch.test.utils import least_used_cuda_device
 
 
-class TestQExponentialPrior(unittest.TestCase):
+class TestQExponentialPrior(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def test_qexponential_prior_to_gpu(self):
         if torch.cuda.is_available():
             prior = QExponentialPrior(0, 1, 1.0).cuda()

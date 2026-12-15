@@ -13,6 +13,7 @@ from qpytorch.means import ConstantMean
 from qpytorch.mlls import SumMarginalLogLikelihood
 from qpytorch.models import IndependentModelList
 from qpytorch.priors import SmoothedBoxPrior
+from qpytorch.test import BaseTestCase
 from gpytorch.test.utils import least_used_cuda_device
 
 POWER = 1.0
@@ -31,7 +32,9 @@ class ExactQEPModel(qpytorch.models.ExactQEP):
         return MultivariateQExponential(mean_x, covar_x, power=self.likelihood.power)
 
 
-class TestModelListQEPRegression(unittest.TestCase):
+class TestModelListQEPRegression(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def test_simple_model_list_qep_regression(self, cuda=False):
         train_x1 = torch.linspace(0, 0.95, 25) + 0.05 * torch.rand(25)
         train_x2 = torch.linspace(0, 0.95, 15) + 0.05 * torch.rand(15)

@@ -16,6 +16,7 @@ from qpytorch.means import ConstantMean
 from qpytorch.priors import LKJCovariancePrior, SmoothedBoxPrior
 
 # Simple training data: let's try to learn a sine function
+torch.manual_seed(0)  # the same data in every run (torch draws a random seed at startup)
 train_x = torch.linspace(0, 1, 100)
 y1_inds = torch.zeros(100, dtype=torch.long)
 y2_inds = torch.ones(100, dtype=torch.long)

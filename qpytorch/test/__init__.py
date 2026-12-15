@@ -17,7 +17,7 @@ __all__ = [
     "BaseLikelihoodTestCase",
     "BaseMeanTestCase",
     "BaseModelTestCase",
-    "BaseTestCase"
+    "BaseTestCase",
     "utils",
     "VariationalModelTestCase",
     "VariationalTestCase",

@@ -11,6 +11,7 @@ from qpytorch.kernels import LCMKernel, MultitaskKernel, RBFKernel
 from gpytorch.likelihoods import MultitaskGaussianLikelihood
 from qpytorch.likelihoods import MultitaskQExponentialLikelihood
 from qpytorch.means import ConstantMean, MultitaskMean
+from qpytorch.test import BaseTestCase
 
 POWER = 1.0
 
@@ -42,7 +43,9 @@ class MultitaskModel_ICM(gpytorch.models.ExactGP if POWER==2 else qpytorch.model
                else MultitaskMultivariateQExponential(mean_x, covar_x, power=self.likelihood.power)
 
 
-class TestLCMKernelRegression(unittest.TestCase):
+class TestLCMKernelRegression(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def test_lcm_icm_equivalence(self):
         # Training points are every 0.1 in [0,1] (note that they're the same for both tasks)
         train_x = torch.linspace(0, 1, 100)

@@ -9,16 +9,22 @@ import gpytorch, qpytorch
 from gpytorch.constraints import GreaterThan
 from qpytorch.distributions import MultivariateNormal, MultivariateQExponential
 from qpytorch.variational import NaturalVariationalDistribution, TrilNaturalVariationalDistribution
+from qpytorch.test import BaseTestCase
 
 TEST_MDL = 'GP'; POWER = {'GP': 2.0, 'QEP': 1.0}[TEST_MDL]
 
-class Float64Test(unittest.TestCase):
+
+class Float64Test(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def setUp(self):
+        super().setUp()
         self.prev_type = torch.get_default_dtype()
         torch.set_default_dtype(torch.float64)
 
     def tearDown(self):
         torch.set_default_dtype(self.prev_type)
+        super().tearDown()
 
 
 class TestNatVariational(Float64Test):
@@ -239,7 +245,9 @@ class _TiltModel(qpytorch.models.ApproximateQEP):
         super().__init__(qpytorch.variational.VariationalStrategy(self, inducing_points, variational_distribution))
 
 
-class TestNaturalTiltGrouping(unittest.TestCase):
+class TestNaturalTiltGrouping(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def test_tilt_is_a_hyperparameter(self):
         # NGD steps by lr * num_data: the tilt of the mixing law must not be among the parameters it updates
         for cls in (NaturalVariationalDistribution, TrilNaturalVariationalDistribution):

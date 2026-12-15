@@ -17,6 +17,8 @@ exec(f"from {mlls} import {'InducingPointKernelAddedLossTerm'} ")
 POWER = 2.0
 
 class TestInducingPointKernelAddedLossTerm(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def test_added_loss_term(self):
         # This loss term won't usually be called with diagonal MVNs
         # However, the loss term only accesses the diagonals of the MVN covariance matrices

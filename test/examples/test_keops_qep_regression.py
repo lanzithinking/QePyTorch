@@ -17,6 +17,7 @@ from qpytorch.test import BaseTestCase
 POWER = 1.0
 
 # Simple training data: let's try to learn a sine function
+torch.manual_seed(0)  # the same data in every run (torch draws a random seed at startup)
 train_x = torch.randn(1000, 2)
 train_y = torch.sin(train_x[..., 0] * (2 * pi) + train_x[..., 1])
 train_y = train_y + torch.randn_like(train_y).mul(0.001)

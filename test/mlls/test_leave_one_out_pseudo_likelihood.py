@@ -14,6 +14,7 @@ from qpytorch.likelihoods import QExponentialLikelihood
 from qpytorch.means import ConstantMean
 from gpytorch.models import ExactGP
 from qpytorch.models import ExactQEP
+from qpytorch.test import BaseTestCase
 
 TEST_MDL = 'QEP'
 mlls = {'GP': 'gpytorch.mlls', 'QEP': 'qpytorch.mlls'}[TEST_MDL]
@@ -45,7 +46,9 @@ class ExactQEPModel(ExactQEP):
         return MultivariateQExponential(mean_x, covar_x, self.likelihood.power)
 
 
-class TestLeaveOneOutPseudoLikelihood(unittest.TestCase):
+class TestLeaveOneOutPseudoLikelihood(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     likelihood_cls = QExponentialLikelihood
 
     def get_data(self, shapes, dtype=None, device=None):

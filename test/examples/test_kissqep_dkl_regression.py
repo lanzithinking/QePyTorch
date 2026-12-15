@@ -43,6 +43,7 @@ class SmallFeatureExtractor(nn.Sequential):
         self.add_module("linear4", nn.Linear(10, 1))
 
 
+torch.manual_seed(0)  # the same data in every run (torch draws a random seed at startup)
 feature_extractor = SmallFeatureExtractor()
 
 

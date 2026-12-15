@@ -13,9 +13,12 @@ from qpytorch.utils.local_mixing import (
     matern_spectrum,
     window_groups,
 )
+from qpytorch.test import BaseTestCase
 
 
-class TestGroupings(unittest.TestCase):
+class TestGroupings(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def test_window_groups(self):
         centers = np.array([[0.1, 0.1], [0.2, 0.9], [0.6, 0.1], [0.9, 0.9], [0.4, 0.4]])
         self.assertEqual(window_groups(centers, 2).tolist(), [0, 1, 2, 3, 0])
@@ -30,7 +33,9 @@ class TestGroupings(unittest.TestCase):
         self.assertEqual(frequency_groups(f, edges=[0.5, 4.5]).tolist(), [0, 1, 1, 1, 1, 1, 2, 2, 2])
 
 
-class TestCosineBasis(unittest.TestCase):
+class TestCosineBasis(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def test_dct_orthonormal(self):
         D = dct_matrix(16, 16)
         self.assertLess(float((D.T @ D - torch.eye(16, dtype=D.dtype)).abs().max()), 1e-12)
@@ -55,7 +60,9 @@ class TestCosineBasis(unittest.TestCase):
         self.assertTrue(bool((lam[1:] <= lam[:-1] + 1e-15).all()))
 
 
-class TestWaveletFrame(unittest.TestCase):
+class TestWaveletFrame(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def test_orthogonal_1d(self):
         frame = WaveletFrame(32, dim=1)
         T = frame.T

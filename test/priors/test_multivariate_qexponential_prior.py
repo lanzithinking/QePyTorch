@@ -6,10 +6,14 @@ import torch
 
 from qpytorch.distributions import MultivariateQExponential
 from qpytorch.priors import MultivariateQExponentialPrior
+from qpytorch.test import BaseTestCase
 from gpytorch.test.utils import least_used_cuda_device
 from linear_operator.operators import DiagLinearOperator
 
-class TestMultivariateQExponentialPrior(unittest.TestCase):
+
+class TestMultivariateQExponentialPrior(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def test_multivariate_qexponential_prior_to_gpu(self):
         if torch.cuda.is_available():
             prior = MultivariateQExponentialPrior(torch.tensor([0.0, 1.0]), covariance_matrix=torch.eye(2), power=torch.tensor(1.0)).cuda()

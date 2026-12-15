@@ -13,6 +13,7 @@ from qpytorch.means import ConstantMean
 from gpytorch.models import ExactGP
 from qpytorch.models import ExactQEP
 from qpytorch.priors import GammaPrior
+from qpytorch.test import BaseTestCase
 
 TEST_MDL = 'QEP'
 mlls = {'GP': 'gpytorch.mlls', 'QEP': 'qpytorch.mlls'}[TEST_MDL]
@@ -84,7 +85,9 @@ class ExactQEPModel(ExactQEP):
         return MultivariateQExponential(mean_x, covar_x, self.likelihood.power)
 
 
-class TestExactMarginalLogLikelihood(unittest.TestCase):
+class TestExactMarginalLogLikelihood(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def test_batched_eval(self):
         train_x = torch.rand(10, 2)
         train_y = torch.randn(10)

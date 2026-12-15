@@ -6,13 +6,17 @@ import torch
 
 from qpytorch.likelihoods import FixedNoiseGaussianLikelihood, FixedNoiseQExponentialLikelihood
 from qpytorch.models import IndependentModelList
+from qpytorch.test import BaseTestCase
 
 # from test_exact_gp import TestExactGP
 from .test_exact_qep import TestExactQEP
 
 TEST_MDL = 'QEP'; POWER = {'GP': 2.0, 'QEP': 1.0}[TEST_MDL]
 
-class TestModelList(unittest.TestCase):
+
+class TestModelList(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def create_model(self, fixed_noise=False):
         if TEST_MDL == 'GP':
             data = TestExactGP.create_test_data(self)

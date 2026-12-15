@@ -19,6 +19,7 @@ POWER = 1.0
 
 # Simple training data: let's try to learn a sine function,
 # but with KISS-QEP let's use 100 training examples.
+torch.manual_seed(0)  # the same data in every run (torch draws a random seed at startup)
 n = 40
 train_x = torch.zeros(pow(n, 2), 2)
 for i in range(n):

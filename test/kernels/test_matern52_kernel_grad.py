@@ -8,7 +8,9 @@ from qpytorch.kernels import Matern52KernelGrad
 from qpytorch.test import BaseKernelTestCase
 
 
-class TestMatern52KernelGrad(unittest.TestCase, BaseKernelTestCase):
+class TestMatern52KernelGrad(BaseKernelTestCase, unittest.TestCase):
+    seed = 0
+
     def create_kernel_no_ard(self, **kwargs):
         return Matern52KernelGrad(**kwargs)
 

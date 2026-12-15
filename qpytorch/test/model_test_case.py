@@ -8,8 +8,12 @@ import torch
 
 import qpytorch
 
+from gpytorch.test.base_test_case import BaseTestCase
 
-class BaseModelTestCase:
+
+class BaseModelTestCase(BaseTestCase):
+    seed = 0  # torch draws a random seed at startup: fix it so that every run is the same
+
     @abstractmethod
     def create_model(self, train_x, train_y, likelihood):
         raise NotImplementedError()

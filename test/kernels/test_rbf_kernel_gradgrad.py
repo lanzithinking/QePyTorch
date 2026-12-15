@@ -8,7 +8,9 @@ from qpytorch.kernels import RBFKernelGradGrad
 from qpytorch.test import BaseKernelTestCase
 
 
-class TestRBFKernelGradGrad(unittest.TestCase, BaseKernelTestCase):
+class TestRBFKernelGradGrad(BaseKernelTestCase, unittest.TestCase):
+    seed = 0
+
     def create_kernel_no_ard(self, **kwargs):
         return RBFKernelGradGrad(**kwargs)
 

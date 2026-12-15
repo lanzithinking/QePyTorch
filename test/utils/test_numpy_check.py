@@ -8,9 +8,12 @@ import numpy
 import torch
 
 import qpytorch
+from qpytorch.test import BaseTestCase
 
 
-class TestNumpyTorchCheck(unittest.TestCase):
+class TestNumpyTorchCheck(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def _warnings(self, np_version, torch_version):
         with mock.patch.object(numpy, "__version__", np_version), mock.patch.object(
             torch, "__version__", torch_version

@@ -14,6 +14,7 @@ POWER = 1.8
 
 # Batch training test: Let's learn hyperparameters on a sine dataset, but test on a sine dataset and a cosine dataset
 # in parallel.
+torch.manual_seed(0)  # the same data in every run (torch draws a random seed at startup)
 train_x = torch.linspace(0, 1, 20)
 train_y = torch.stack(
     [

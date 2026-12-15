@@ -41,6 +41,8 @@ class QEPWithDerivatives(qpytorch.models.ExactQEP):
 
 
 class TestDerivativeQEPFutures(BaseTestCase, unittest.TestCase):
+    seed = 0
+
 
     # Inspired by test_lanczos_fantasy_model
     def test_derivative_qep_futures(self):

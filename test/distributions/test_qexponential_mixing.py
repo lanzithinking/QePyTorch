@@ -114,6 +114,8 @@ class TestQExponentialMixingQuadrature(BaseTestCase, unittest.TestCase):
 
 
 class TestLogMTable(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def test_log_M_and_mean(self):
         rho = torch.tensor([1e-3, 0.3, 2.0, 17.0, 150.0, 3000.0], dtype=torch.float64)
         for q, nu in ((1.0, 1.0), (1.0, 4.0), (0.7, 9.0)):

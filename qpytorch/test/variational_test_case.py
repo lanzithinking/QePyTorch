@@ -14,6 +14,8 @@ from gpytorch.test.base_test_case import BaseTestCase
 
 
 class VariationalTestCase(BaseTestCase):
+    seed = 0  # torch draws a random seed at startup: fix it so that every run is the same
+
     def _make_model_and_likelihood(
         self,
         num_inducing=16,

@@ -12,7 +12,10 @@ from qpytorch.test import BaseTestCase
 
 
 class TestQExponential(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def setUp(self):
+        super().setUp()
         self.m = torch.tensor([3.0])
         self.ms = torch.tensor([[0.0], [1.0], [2.0], [3.0]])
         self.ms_expanded = self.ms.expand(4, 3)

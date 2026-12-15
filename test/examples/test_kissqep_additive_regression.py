@@ -15,6 +15,7 @@ from qpytorch.means import ZeroMean
 
 POWER = 1.0
 
+torch.manual_seed(0)  # the same data in every run (torch draws a random seed at startup)
 n = 20
 train_x = torch.zeros(pow(n, 2), 2)
 for i in range(n):

@@ -14,6 +14,7 @@ from qpytorch.test import BaseTestCase
 POWER = 2.0
 
 # Simple training data: let's try to learn a sine function
+torch.manual_seed(0)  # the same data in every run (torch draws a random seed at startup)
 train_x = torch.linspace(0, 1, 100)
 
 # y1 function is sin(2*pi*x) with noise N(0, 0.04)

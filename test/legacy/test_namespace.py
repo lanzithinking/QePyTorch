@@ -37,6 +37,8 @@ LEGACY_CLASSES = {
 
 
 class TestLegacyNamespace(BaseTestCase, unittest.TestCase):
+    seed = 0
+
     def test_legacy_classes(self):
         for sub, names in LEGACY_CLASSES.items():
             legacy_sub, consistent_sub = getattr(legacy, sub), getattr(qpytorch, sub)

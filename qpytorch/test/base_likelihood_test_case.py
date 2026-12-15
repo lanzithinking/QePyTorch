@@ -15,6 +15,8 @@ from gpytorch.test.base_test_case import BaseTestCase
 
 
 class BaseLikelihoodTestCase(BaseTestCase):
+    seed = 0  # torch draws a random seed at startup: fix it so that every run is the same
+
     @abstractmethod
     def create_likelihood(self, **kwargs):
         raise NotImplementedError()
