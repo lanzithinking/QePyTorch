@@ -176,6 +176,47 @@ html_theme_options = {
     # 'logo_only': False,
 }
 
+# "View on GitHub" link of each page (see _templates/breadcrumbs.html), and "Open in Colab" for the example notebooks.
+# The example pages are built from a copy of the top-level examples folder (see above), so they link to that folder.
+github_repo_url = "https://github.com/lanzithinking/QePyTorch"
+github_version = os.environ.get("READTHEDOCS_GIT_IDENTIFIER", "main")  # the branch or tag Read the Docs builds
+
+
+def _source_path_in_repo(app, docname):
+    """Path in the repository of the source file of a page."""
+    path = os.path.relpath(app.env.doc2path(docname), app.srcdir).replace(os.sep, "/")
+    return path if path.startswith("examples/") else "docs/source/" + path
+
+
+def _add_github_page_url(app, pagename, templatename, context, doctree):
+    if doctree is not None and pagename in app.env.all_docs:
+        context["github_page_url"] = f"{github_repo_url}/blob/{github_version}/{_source_path_in_repo(app, pagename)}"
+
+
+nbsphinx_prolog = (
+    r"""
+.. raw:: html
+
+    <div class="admonition note">
+      <p>To run this example interactively, open it in Google Colab:
+      <a href="https://colab.research.google.com/github/"""
+    + github_repo_url.split("github.com/")[1]
+    + f"/blob/{github_version}/"
+    + r"""{{ env.docname }}.ipynb" target="_blank" rel="noopener"><img alt="Open In Colab"
+      src="https://colab.research.google.com/assets/colab-badge.svg" style="vertical-align: middle;"></a>
+      Colab does not come with QPyTorch: run <code>%pip install git+"""
+    + github_repo_url
+    + f".git@{github_version}"
+    + r"""</code> in a first cell.</p>
+    </div>
+"""
+)
+
+
+def setup(app):
+    app.connect("html-page-context", _add_github_page_url)
+
+
 # Theme options are theme-specific and customize the look and feel of a theme
 # further.  For a list of options available for each theme, see the
 # documentation.
