@@ -8,6 +8,10 @@
 QPyTorch's documentation
 ====================================
 
+.. note::
+   The tutorials and examples can be run interactively in Google Colab with the "Open in Colab" button at the top of
+   their pages. Colab does not come with QPyTorch: run |colab_pip_install| in a first cell.
+
 .. toctree::
    :glob:
    :maxdepth: 1

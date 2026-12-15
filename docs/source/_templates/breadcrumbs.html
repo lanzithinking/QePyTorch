@@ -1,9 +1,14 @@
-{#- The theme's breadcrumbs, with a "View on GitHub" link (set in conf.py) in place of "View page source". -#}
+{#- The theme's breadcrumbs, with "View on GitHub" (and "Open in Colab" for the example notebooks) in place of
+    "View page source". The links are set in conf.py. -#}
 {%- extends "!breadcrumbs.html" %}
 {% block breadcrumbs_aside %}
   <li class="wy-breadcrumbs-aside">
     {% if github_page_url %}
       <a href="{{ github_page_url }}" class="fa fa-github"> View on GitHub</a>
+    {% endif %}
+    {% if colab_url %}
+      <a href="{{ colab_url }}" class="colab-badge" target="_blank" rel="noopener"><img alt="Open In Colab"
+        src="https://colab.research.google.com/assets/colab-badge.svg"></a>
     {% endif %}
   </li>
 {% endblock %}

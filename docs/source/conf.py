@@ -13,6 +13,7 @@
 # documentation root, use os.path.abspath to make it absolute, like shown here.
 
 import os
+import datetime
 import io
 import re
 import shutil
@@ -90,7 +91,7 @@ for root, dirs, files in os.walk(examples_source):
 # -- Project information -----------------------------------------------------
 
 project = "QePyTorch"
-copyright = "2025, lanzithinking"
+copyright = f"{datetime.date.today().year}, lanzithinking"  # the year the docs are built
 author = "lanzithinking"
 
 # The short X.Y version
@@ -176,7 +177,7 @@ html_theme_options = {
     # 'logo_only': False,
 }
 
-# "View on GitHub" link of each page (see _templates/breadcrumbs.html), and "Open in Colab" for the example notebooks.
+# "View on GitHub" link of each page and "Open in Colab" badge of each example notebook (see _templates/breadcrumbs.html).
 # The example pages are built from a copy of the top-level examples folder (see above), so they link to that folder.
 github_repo_url = "https://github.com/lanzithinking/QePyTorch"
 github_version = os.environ.get("READTHEDOCS_GIT_IDENTIFIER", "main")  # the branch or tag Read the Docs builds
@@ -188,33 +189,24 @@ def _source_path_in_repo(app, docname):
     return path if path.startswith("examples/") else "docs/source/" + path
 
 
-def _add_github_page_url(app, pagename, templatename, context, doctree):
-    if doctree is not None and pagename in app.env.all_docs:
-        context["github_page_url"] = f"{github_repo_url}/blob/{github_version}/{_source_path_in_repo(app, pagename)}"
+def _add_source_links(app, pagename, templatename, context, doctree):
+    if doctree is None or pagename not in app.env.all_docs:
+        return
+    path = _source_path_in_repo(app, pagename)
+    context["github_page_url"] = f"{github_repo_url}/blob/{github_version}/{path}"
+    if path.endswith(".ipynb"):
+        repo = github_repo_url.split("github.com/")[1]
+        context["colab_url"] = f"https://colab.research.google.com/github/{repo}/blob/{github_version}/{path}"
 
 
-nbsphinx_prolog = (
-    r"""
-.. raw:: html
-
-    <div class="admonition note">
-      <p>To run this example interactively, open it in Google Colab:
-      <a href="https://colab.research.google.com/github/"""
-    + github_repo_url.split("github.com/")[1]
-    + f"/blob/{github_version}/"
-    + r"""{{ env.docname }}.ipynb" target="_blank" rel="noopener"><img alt="Open In Colab"
-      src="https://colab.research.google.com/assets/colab-badge.svg" style="vertical-align: middle;"></a>
-      Colab does not come with QPyTorch: run <code>%pip install git+"""
-    + github_repo_url
-    + f".git@{github_version}"
-    + r"""</code> in a first cell.</p>
-    </div>
+# The command that installs this version of QPyTorch in Colab, for the note on the cover page.
+rst_epilog = f"""
+.. |colab_pip_install| replace:: ``%pip install git+{github_repo_url}.git@{github_version}``
 """
-)
 
 
 def setup(app):
-    app.connect("html-page-context", _add_github_page_url)
+    app.connect("html-page-context", _add_source_links)
 
 
 # Theme options are theme-specific and customize the look and feel of a theme
