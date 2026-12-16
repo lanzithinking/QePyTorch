@@ -2,7 +2,8 @@
 """
 Exact prediction strategies (review of 2026-12-15): fantasies of RFF models keep the mixing law, fantasies with missing
 targets, RFF and SKI predictions with missing targets, multitask fantasies, gradients of the tilt with missing targets,
-online variational conditioning with RFF and SKI kernels.
+online variational conditioning with RFF and SKI kernels. Follow-up review: WISKI predictions with missing targets,
+fantasies with fixed multitask noise in different layouts, singleton fantasy and model batch dimensions.
 """
 
 import unittest
@@ -353,6 +354,188 @@ class TestOnlineConditioningStructuredKernels(BaseTestCase, unittest.TestCase):
                                 self.assertEqual(float(pred.power), q)
                                 self.assertAllClose(pred.nu, torch.tensor(9.0, dtype=torch.float64), rtol=0, atol=1e-6)
                                 self.assertAllClose(pred.rho, 5.0 + r_new, rtol=1e-4, atol=1e-5)
+
+
+class TestWISKIWithMissingTargets(BaseTestCase, unittest.TestCase):
+    """WISKI predictions condition on the observed targets only (follow-up review)."""
+
+    seed = 0
+
+    def _model(self, x, y, wiski):
+        from .test_exact_qep import InterpolatedExactQEPModel
+
+        likelihood = qpytorch.likelihoods.QExponentialLikelihood(power=torch.tensor(1.5, dtype=torch.float64))
+        model = InterpolatedExactQEPModel(x, y, likelihood, should_use_wiski=wiski).double()
+        with torch.no_grad():
+            model.mean_module.constant.fill_(0.2)
+            model.covar_module.base_kernel.outputscale = 1.3
+            model.covar_module.base_kernel.base_kernel.lengthscale = 0.2
+            likelihood.noise = 0.05
+        model.eval()
+        return model
+
+    def test_equals_observed_rows(self):
+        x = torch.linspace(0, 1, 12, dtype=torch.float64).unsqueeze(-1)
+        y = torch.sin(6 * x[:, 0])
+        xt = torch.tensor([[0.2], [0.5], [0.9]], dtype=torch.float64)
+        for policy in ["mask", "fill"]:
+            for missing in [[3], list(range(12))]:
+                keep = [i for i in range(12) if i not in missing]
+                y_nan = y.clone()
+                y_nan[missing] = float("nan")
+                with torch.no_grad(), qpytorch.settings.observation_nan_policy(policy):
+                    if keep:
+                        ref = self._model(x[keep], y[keep], wiski=False)(xt)
+                    else:  # nothing observed: the prior
+                        ref = self._model(x, y, wiski=False).forward(xt)
+                    for wiski in [False, True]:
+                        pred = self._model(x, y_nan, wiski)(xt)
+                        self.assertFalse(bool(torch.isnan(pred.mean).any()))
+                        self.assertAllClose(pred.mean, ref.mean, rtol=0, atol=1e-6)
+                        self.assertAllClose(pred.variance, ref.variance, rtol=0, atol=1e-6)
+                        self.assertAllClose(pred.rho, ref.rho, rtol=1e-6, atol=1e-6)
+
+
+class _FixedNoiseMultitaskModel(qpytorch.models.ExactQEP):
+    def __init__(self, x, y, likelihood, batch_shape=torch.Size()):
+        super().__init__(x, y, likelihood)
+        self.mean_module = qpytorch.means.MultitaskMean(
+            qpytorch.means.ConstantMean(batch_shape=batch_shape), num_tasks=2
+        )
+        self.covar_module = qpytorch.kernels.MultitaskKernel(
+            qpytorch.kernels.RBFKernel(batch_shape=batch_shape), num_tasks=2, rank=1
+        )
+
+    def forward(self, x):
+        return qpytorch.distributions.MultitaskMultivariateQExponential(
+            self.mean_module(x), self.covar_module(x), power=self.likelihood.power
+        )
+
+
+class TestFixedNoiseFantasyLayouts(BaseTestCase, unittest.TestCase):
+    """
+    Fantasies of a multitask model with fixed noise when the training and the fantasy noise have different layouts:
+    one variance per point (shared by the tasks) or one per point and task (follow-up review).
+    """
+
+    seed = 0
+
+    def _model(self, x, y, noise, batch_shape):
+        power = torch.tensor(1.5, dtype=torch.float64)
+        likelihood = qpytorch.likelihoods.MultitaskFixedNoiseQExponentialLikelihood(
+            num_tasks=2, noise=noise, power=power
+        )
+        model = _FixedNoiseMultitaskModel(x, y, likelihood, batch_shape).double()
+        model.eval()
+        return model
+
+    @staticmethod
+    def _per_task(noise, per_task, batch_shape):
+        # the explicit `... x t x n` layout of a noise
+        noise = noise if per_task else noise.unsqueeze(-2)
+        return noise.expand(*torch.broadcast_shapes(noise.shape[:-2], batch_shape), 2, noise.shape[-1])
+
+    def test_equals_direct_conditioning(self):
+        cases = [
+            # model batch, training noise (per task?), fantasy batch, fantasy noise (per task?)
+            ((), (2, 7), True, (), (2,), False),  # per task, then shared
+            ((), (7,), False, (), (2, 2), True),  # shared, then per task
+            ((), (2, 7), True, (3,), (2,), False),  # a batch of fantasies at the same points
+            ((), (7,), False, (3,), (2, 2), True),
+            ((2,), (2, 7), False, (2,), (2, 2), False),  # a batch of two models: `2 x 7` is a batch of shared noises
+            ((2,), (2, 2, 7), True, (2,), (2, 2), False),
+        ]
+        xt = torch.rand(3, 1, dtype=torch.float64)
+        for model_batch, old_shape, old_per_task, fantasy_batch, new_shape, new_per_task in cases:
+            model_batch, fantasy_batch = torch.Size(model_batch), torch.Size(fantasy_batch)
+            x = torch.rand(*model_batch, 7, 1, dtype=torch.float64)
+            y = torch.randn(*model_batch, 7, 2, dtype=torch.float64)
+            old = 0.05 + 0.1 * torch.rand(old_shape, dtype=torch.float64)
+            new = 0.05 + 0.1 * torch.rand(new_shape, dtype=torch.float64)
+            xn = torch.rand(*model_batch, 2, 1, dtype=torch.float64)
+            yn = torch.randn(*torch.broadcast_shapes(fantasy_batch, model_batch), 2, 2, dtype=torch.float64)
+            out = yn.shape[:-2]
+            with torch.no_grad():
+                model = self._model(x, y, old, model_batch)
+                model(xt)
+                pred = model.get_fantasy_model(xn, yn, noise=new)(xt)
+                noise = torch.cat(
+                    [
+                        self._per_task(old, old_per_task, model_batch).expand(*out, 2, 7),
+                        self._per_task(new, new_per_task, out).expand(*out, 2, 2),
+                    ],
+                    -1,
+                )
+                ref = self._model(
+                    torch.cat([x.expand(*out, 7, 1), xn.expand(*out, 2, 1)], -2),
+                    torch.cat([y.expand(*out, 7, 2), yn], -2),
+                    noise,
+                    model_batch,
+                )
+                ref.load_state_dict(model.state_dict(), strict=False)
+                ref = ref(xt)
+            self.assertEqual(pred.mean.shape, ref.mean.shape)
+            self.assertAllClose(pred.mean, ref.mean, rtol=0, atol=1e-6)
+            self.assertAllClose(pred.variance, ref.variance, rtol=0, atol=1e-6)
+            self.assertAllClose(pred.rho, ref.rho, rtol=1e-6, atol=1e-6)
+
+
+class TestSingletonFantasyBatch(BaseTestCase, unittest.TestCase):
+    """A fantasy batch dimension of size one broadcasts against the model batch, and vice versa (follow-up review)."""
+
+    seed = 0
+
+    def _model(self, x, y, batch_shape):
+        power = torch.tensor(1.5, dtype=torch.float64)
+        likelihood = qpytorch.likelihoods.QExponentialLikelihood(power=power, batch_shape=batch_shape)
+        model = _BatchModel(x, y, likelihood, power, batch_shape).double()
+        model.eval()
+        return model
+
+    def test_equals_expanded_fantasies(self):
+        cases = [
+            # model batch, fantasy input batch, fantasy target batch
+            ((2,), (1,), (1,)),
+            ((2,), (1,), (3, 1)),
+            ((1,), (2,), (2,)),
+            ((1,), (3, 2), (3, 2)),
+            ((2,), (2,), (3, 2)),
+        ]
+        xt = torch.rand(4, 1, dtype=torch.float64)
+        for model_batch, input_batch, target_batch in cases:
+            model_batch = torch.Size(model_batch)
+            x = torch.rand(*model_batch, 7, 1, dtype=torch.float64)
+            y = torch.randn(*model_batch, 7, dtype=torch.float64)
+            xn = torch.rand(*input_batch, 2, 1, dtype=torch.float64)
+            yn = torch.randn(*target_batch, 2, dtype=torch.float64)
+            out = torch.broadcast_shapes(model_batch, target_batch)
+            with torch.no_grad():
+                model = self._model(x, y, model_batch)
+                model(xt)
+                pred = model.get_fantasy_model(xn, yn)(xt)
+                # the same fantasies with every batch dimension explicit
+                ref = self._model(
+                    torch.cat([x.expand(*out, 7, 1), xn.expand(*out, 2, 1)], -2),
+                    torch.cat([y.expand(*out, 7), yn.expand(*out, 2)], -1),
+                    model_batch,
+                )
+                ref.load_state_dict(model.state_dict())
+                ref = ref(xt)
+            self.assertEqual(pred.mean.shape, ref.mean.shape)
+            self.assertAllClose(pred.mean, ref.mean, rtol=0, atol=1e-6)
+            self.assertAllClose(pred.variance, ref.variance, rtol=0, atol=1e-6)
+            self.assertAllClose(pred.rho, ref.rho, rtol=1e-6, atol=1e-6)
+
+
+class _BatchModel(qpytorch.models.ExactQEP):
+    def __init__(self, x, y, likelihood, power, batch_shape):
+        super().__init__(x, y, likelihood)
+        self.power = power
+        self.mean_module = qpytorch.means.ConstantMean(batch_shape=batch_shape)
+        self.covar_module = qpytorch.kernels.RBFKernel(batch_shape=batch_shape)
+
+    def forward(self, x):
+        return MultivariateQExponential(self.mean_module(x), self.covar_module(x), power=self.power)
 
 
 if __name__ == "__main__":

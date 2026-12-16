@@ -114,6 +114,13 @@ class QExponential(Distribution):
         return bool((self.nu.detach() != 0).any() or (self.rho.detach() != 0).any())
 
     @property
+    def _constant_untilted(self) -> bool:
+        """Untilted law whose tilt needs no gradient: the closed forms of the untilted law apply."""
+        if self.is_tilted:
+            return False
+        return not (torch.is_grad_enabled() and (self.nu.requires_grad or self.rho.requires_grad))
+
+    @property
     def mean(self) -> Tensor:
         return self.loc
 
@@ -134,7 +141,7 @@ class QExponential(Distribution):
         r""":math:`\sqrt{\mathbb E[\xi^{-1}]}`: the standard deviation of :math:`x` is `scale * rescalor`."""
         if self.is_gaussian:
             return torch.ones((), dtype=self.loc.dtype, device=self.loc.device)
-        if not self.is_tilted:
+        if self._constant_untilted:
             return qexponential_kappa(self.power).sqrt().to(self.loc.dtype)
         return self.mixing.mean_inverse.sqrt().to(self.loc.dtype)
 
@@ -192,7 +199,7 @@ class QExponential(Distribution):
         log_scale = self.scale.log()
         if self.is_gaussian:
             return -0.5 * (z.square() + math.log(2 * math.pi)) - log_scale
-        if not self.is_tilted:
+        if self._constant_untilted:
             q = _as_power(self.power).to(z.dtype)
             return -0.5 * z.abs().pow(q) - self._log_normalizing_constant().to(z.dtype) - log_scale
         lm = log_M(self.power, self.nu + 1.0, self.rho + z.square()) - self.mixing.log_normalizer()
@@ -209,7 +216,7 @@ class QExponential(Distribution):
         z = (value - self.loc) / self.scale
         if self.is_gaussian:
             return 0.5 * (1 + torch.erf(z / math.sqrt(2)))
-        if not self.is_tilted:
+        if self._constant_untilted:
             q = _as_power(self.power).to(z.dtype)
             return 0.5 + 0.5 * torch.sign(z) * torch.special.gammainc(1.0 / q, 0.5 * z.abs().pow(q))
         xi, log_w = self.mixing.gauss_rule(num_nodes)
@@ -262,8 +269,9 @@ class QExponential(Distribution):
         if self.is_gaussian:
             return 0.5 + 0.5 * math.log(2 * math.pi) + log_scale
         q = _as_power(self.power).to(torch.float64)
-        if not self.is_tilted:
-            return (1.0 / q + self._log_normalizing_constant()).to(log_scale.dtype) + log_scale
+        untilted = (1.0 / q + self._log_normalizing_constant()).to(log_scale.dtype) + log_scale
+        if self._constant_untilted:
+            return untilted
         from scipy.special import roots_genlaguerre
 
         xi, log_w = self.mixing.gauss_rule(num_nodes)  # mix_batch x K
@@ -276,7 +284,10 @@ class QExponential(Distribution):
         lm = log_M(self.power, nu + 1.0, rho + r)
         e_lm = (torch.exp(log_w.to(torch.float64).unsqueeze(-1) + log_wz) * lm).sum((-1, -2))
         h = 0.5 * math.log(2 * math.pi) - e_lm + self.mixing.log_normalizer().to(torch.float64)
-        return h.to(log_scale.dtype) + log_scale
+        h = h.to(log_scale.dtype) + log_scale
+        if not self.is_tilted:  # zero tilt with a gradient: the exact value, the derivatives of the Gauss rule
+            h = untilted + (h - h.detach())
+        return h
 
     def __repr__(self) -> str:
         return f"QExponential(loc: {self.loc.size()}, scale: {self.scale.size()}, power: {self.power})"

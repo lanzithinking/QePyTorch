@@ -85,6 +85,29 @@ def posterior_mixing_kwargs(strategy) -> dict:
     return kwargs
 
 
+def _fantasy_likelihood(
+    likelihood, train_batch_shape: torch.Size, fantasy_batch_shape: torch.Size, **kwargs
+):
+    r"""
+    The likelihood of a fantasy model. A multitask likelihood with fixed noise also gets the batch shapes of the
+    training and the fantasy outputs, to tell the batch and task dimensions of the old and the new noise apart.
+    """
+    if getattr(likelihood, "_fantasy_noise_needs_batch_shapes", False) and "noise" in kwargs:
+        kwargs = dict(kwargs, train_batch_shape=train_batch_shape, fantasy_batch_shape=fantasy_batch_shape)
+    return likelihood.get_fantasy_likelihood(**kwargs)
+
+
+def _broadcast_batch(train_train_covar: LinearOperator, fant_train_covar: Tensor) -> LinearOperator:
+    r"""
+    The training covariance expanded to the batch shape of the fantasy covariances when both have the same number
+    of batch dimensions but differ in size (a singleton batch of the model with a batch of fantasies).
+    """
+    batch_shape = torch.broadcast_shapes(train_train_covar.batch_shape, fant_train_covar.shape[:-2])
+    if train_train_covar.batch_shape != batch_shape and len(train_train_covar.batch_shape) == len(batch_shape):
+        return train_train_covar.expand(*batch_shape, *train_train_covar.matrix_shape)
+    return train_train_covar
+
+
 class DefaultPredictionStrategy:
     def __init__(
         self,
@@ -235,8 +258,10 @@ class DefaultPredictionStrategy:
 
         # Evaluate fant x train and fant x fant covariance matrices, leave train x train unevaluated.
         fant_fant_covar = full_covar[..., num_train:, num_train:]
+        train_batch_shape = self.train_prior_dist.batch_shape
+        fant_batch_shape = torch.broadcast_shapes(train_batch_shape, target_batch_shape)
         dist = self.train_prior_dist.__class__(fant_mean, fant_fant_covar, **_prior_kwargs(self.train_prior_dist))
-        fant_likelihood = self.likelihood.get_fantasy_likelihood(**kwargs)
+        fant_likelihood = _fantasy_likelihood(self.likelihood, train_batch_shape, fant_batch_shape, **kwargs)
         fant_obs = fant_likelihood(dist, inputs, **kwargs)
 
         fant_fant_covar = fant_obs.covariance_matrix
@@ -295,14 +320,16 @@ class DefaultPredictionStrategy:
             fant_mean_cache = torch.cat((fant_cache_upper, fant_cache_lower), dim=-1)
 
             # now update the root and root inverse
-            new_lt = self.lik_train_train_covar.cat_rows(fant_train_covar, fant_fant_covar)
+            new_lt = _broadcast_batch(self.lik_train_train_covar, fant_train_covar).cat_rows(
+                fant_train_covar, fant_fant_covar
+            )
             new_root = new_lt.root_decomposition().root
             if settings.detach_test_caches.on():
                 new_covar_cache = new_lt.root_inv_decomposition().root.detach()
             else:
                 new_covar_cache = new_lt.root_inv_decomposition().root
         elif self._replaced_train_covar:
-            new_lt = self.lik_train_train_covar.cat_rows(
+            new_lt = _broadcast_batch(self.lik_train_train_covar, fant_train_covar).cat_rows(
                 fant_train_covar, fant_fant_covar, generate_roots=False, generate_inv_roots=False
             )
 
@@ -1024,7 +1051,9 @@ class InterpolatedPredictionStrategy(DefaultPredictionStrategy):
         )
 
     def exact_predictive_mean(self, test_mean, test_train_covar):
-        precomputed_cache = self.fantasy_mean_cache if self.uses_wiski else self.mean_cache
+        # the WISKI cache uses every training target: with missing targets, the cache of the observed targets
+        missing = self._observed_mask(settings.observation_nan_policy.value()) is not None
+        precomputed_cache = self.fantasy_mean_cache if self.uses_wiski and not missing else self.mean_cache
         test_interp_indices = test_train_covar.left_interp_indices
         test_interp_values = test_train_covar.left_interp_values
         res = left_interp(test_interp_indices, test_interp_values, precomputed_cache).squeeze(-1) + test_mean

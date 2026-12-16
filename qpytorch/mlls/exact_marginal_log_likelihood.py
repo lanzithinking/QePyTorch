@@ -6,6 +6,7 @@ from linear_operator.operators import MaskedLinearOperator
 
 from .. import settings
 from ..distributions import MultivariateNormal, MultivariateQExponential
+from ..distributions._observed import observed_covariance_mask, select_observed, warn_legacy_reduced_data
 from ..legacy.distributions import MultivariateQExponential as LegacyMultivariateQExponential
 from ..models.exact_prediction_strategies import _prior_kwargs
 from ..likelihoods import _GaussianLikelihoodBase, _QExponentialLikelihoodBase
@@ -13,7 +14,7 @@ from .marginal_log_likelihood import MarginalLogLikelihood
 
 
 class ExactMarginalLogLikelihood(MarginalLogLikelihood):
-    """
+    r"""
     The exact marginal log likelihood (MLL) for an exact Gaussian (Q-Exponential) process with a
     Gaussian (Q-Exponential) likelihood.
 
@@ -21,6 +22,13 @@ class ExactMarginalLogLikelihood(MarginalLogLikelihood):
         This module will not work with anything other than a :obj:`~qpytorch.likelihoods.GaussianLikelihood`
         (:obj:`~qpytorch.likelihoods.QExponentialLikelihood`) and a :obj:`~gpytorch.models.ExactGP` (:obj:`~qpytorch.models.ExactQEP`). 
         It also cannot be used in conjunction with stochastic optimization.
+
+    .. note::
+        Under :class:`~qpytorch.settings.observation_nan_policy` ``'mask'``, the MLL is the density of the observed
+        targets under the marginal of the observed coordinates: exact for the Gaussian and the (consistent) Q-EP. For
+        the legacy Q-EP (:mod:`qpytorch.legacy`) with :math:`q \neq 2` it is the legacy law of the observed
+        coordinates, a reduced-data approximation kept from QPyTorch v0.2 (with a
+        :class:`~qpytorch.utils.warnings.QEPInputWarning`): the legacy laws are not the marginals of one another.
 
     :param ~qpytorch.likelihoods.GaussianLikelihood (~qpytorch.likelihoods.QExponentialLikelihood) likelihood: The Gaussian (Q-Exponential) likelihood for the model
     :param ~gpytorch.models.ExactGP (~qpytorch.models.ExactQEP) model: The exact GP (QEP) model
@@ -72,13 +80,13 @@ class ExactMarginalLogLikelihood(MarginalLogLikelihood):
         # Remove NaN values if enabled
         if settings.observation_nan_policy.value() == "mask":
             observed = settings.observation_nan_policy._get_observed(target, output.event_shape)
+            # the mean, the covariance and the targets in one order (task-major for interleaved=False)
+            flat = observed_covariance_mask(output, observed)
+            mean = select_observed(output.mean, output, observed)
+            covar = MaskedLinearOperator(output.lazy_covariance_matrix, flat, flat)
+            target = select_observed(target, output, observed)
             if isinstance(function_dist, MultivariateNormal):
-                output = MultivariateNormal(
-                    mean=output.mean[..., observed],
-                    covariance_matrix=MaskedLinearOperator(
-                        output.lazy_covariance_matrix, observed.reshape(-1), observed.reshape(-1)
-                    ),
-                )
+                output = MultivariateNormal(mean=mean, covariance_matrix=covar)
             else:
                 # keep the mixing law (consistent Q-EP) or the power (legacy Q-EP) of the marginal
                 qep_class = (
@@ -86,14 +94,9 @@ class ExactMarginalLogLikelihood(MarginalLogLikelihood):
                     if isinstance(output, LegacyMultivariateQExponential)
                     else MultivariateQExponential
                 )
-                output = qep_class(
-                    mean=output.mean[..., observed],
-                    covariance_matrix=MaskedLinearOperator(
-                        output.lazy_covariance_matrix, observed.reshape(-1), observed.reshape(-1)
-                    ),
-                    **_prior_kwargs(output),
-                )
-            target = target[..., observed]
+                if qep_class is LegacyMultivariateQExponential:
+                    warn_legacy_reduced_data(output.power, observed)
+                output = qep_class(mean=mean, covariance_matrix=covar, **_prior_kwargs(output))
         elif settings.observation_nan_policy.value() == "fill":
             raise ValueError("NaN observation policy 'fill' is not supported by ExactMarginalLogLikelihood!")
 

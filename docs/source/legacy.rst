@@ -88,6 +88,12 @@ variational distribution) and ``qep.variational.VariationalStrategy``.
     :doc:`QEP-LVM <examples/045_QEPLVM/index>` and
     :doc:`Solving PDE with QEP <examples/078_QEP_Modeling_with_Derivatives/Solve_PDE_with_QEP>` do to find where a
     difference comes from, but such a model is neither the legacy nor the consistent Q-EP.
+  * With missing targets under :class:`~qpytorch.settings.observation_nan_policy` ``'mask'``, a legacy Q-EP with
+    :math:`q \neq 2` is evaluated, as in QPyTorch v0.2, with the legacy law of the observed coordinates. Since the
+    legacy laws are not the marginals of one another, this is a reduced-data approximation, not the likelihood of
+    the observed targets under the legacy law of all the targets, and QPyTorch warns about it with a
+    :class:`~qpytorch.utils.warnings.QEPInputWarning`. The consistent Q-EP gives the exact likelihood of the observed
+    targets.
   * The ``Legacy``-prefixed names of the QPyTorch 0.3 development versions (e.g.
     ``qpytorch.distributions.LegacyMultivariateQExponential``) still resolve to these classes, with a
     :class:`DeprecationWarning`.

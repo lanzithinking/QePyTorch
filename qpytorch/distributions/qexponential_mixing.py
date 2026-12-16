@@ -168,6 +168,13 @@ def _log_M_at_zero(q: Tensor, nu: Tensor) -> Tensor:
     return torch.where(finite, val, torch.full_like(val, math.inf))
 
 
+def _exp_or_inf(log_value: Tensor) -> Tensor:
+    r"""`exp(log_value)`, `+inf` where `log_value` is `+inf`, with finite gradients (zero where infinite)."""
+    finite = torch.isfinite(log_value)
+    res = torch.exp(torch.where(finite, log_value, torch.zeros_like(log_value)))
+    return torch.where(finite, res, torch.full_like(res, math.inf))
+
+
 def _mean_log_at_zero(q: Tensor, nu: Tensor) -> Tensor:
     r"""
     :math:`\mathbb E[\log\xi]` under :math:`F_q^{(\nu,0)}` (:math:`\nu<q+1`): :math:`2\,\partial_\nu\log M_\nu(0)`.
@@ -792,6 +799,17 @@ class QExponentialMixing(Distribution):
         return bool((self.nu.detach() != 0).any() or (self.rho.detach() != 0).any())
 
     @property
+    def _constant_untilted(self) -> bool:
+        r"""
+        Untilted law whose tilt needs no gradient, so the closed forms of the untilted law apply. A tilt
+        :math:`\nu=\rho=0` that requires a gradient goes through the boundary-aware tilted computation, which gives
+        the derivatives at :math:`\nu=\rho=0` (e.g. :math:`\partial_\rho\log M_0(0)=-\mathbb E[\xi]/2`).
+        """
+        if self.is_tilted:
+            return False
+        return not (torch.is_grad_enabled() and (self.nu.requires_grad or self.rho.requires_grad))
+
+    @property
     def quadrature(self) -> _TiltedQuadrature:
         if self._quad is None:
             if self.is_degenerate:
@@ -822,7 +840,7 @@ class QExponentialMixing(Distribution):
         r""":math:`\log M_\nu(\rho)` (differentiable in :math:`q,\nu,\rho`)."""
         if self.is_degenerate:
             return self._out(-0.5 * self.rho)
-        if not self.is_tilted:
+        if self._constant_untilted:
             return self._full(0.0)
         return self._out(self.quadrature.log_M)
 
@@ -830,7 +848,7 @@ class QExponentialMixing(Distribution):
         r""":math:`\mathbb E[\xi^k]=M_{\nu+2k}(\rho)/M_\nu(\rho)` (infinite if the moment does not exist)."""
         if self.is_degenerate:
             return self._full(1.0)
-        if not self.is_tilted and (not isinstance(k, Tensor) or k.numel() == 1):
+        if self._constant_untilted and (not isinstance(k, Tensor) or k.numel() == 1):
             k_val = float(k)
             if k_val < (float(self.power) + 1.0) / 2.0:
                 return self._out(qexponential_inverse_moment(self.power, -k_val).expand(self.batch_shape))
@@ -841,7 +859,7 @@ class QExponentialMixing(Distribution):
             res = quad.log_expect_exp(lambda s: k_val * s).exp()
             if bool(quad.rho_zero.any()):  # E[xi^k] = M_{nu+2k}(0) / M_nu(0), infinite for nu + 2k >= q + 1
                 q, nu = self.power.to(_DTYPE), self.nu.to(_DTYPE).expand(self.batch_shape)
-                exact = torch.exp(_log_M_at_zero(q, nu + 2.0 * k_val) - quad.log_M)
+                exact = _exp_or_inf(_log_M_at_zero(q, nu + 2.0 * k_val) - quad.log_M)
                 res = torch.where(quad.rho_zero, exact, res)
             return self._out(res)
         return self._out(torch.exp(log_M(self.power, self.nu + 2.0 * k, self.rho) - quad.log_M))
@@ -995,7 +1013,8 @@ def kl_mixing_mixing(p: QExponentialMixing, q: QExponentialMixing) -> Tensor:
         # tail of xi: E[xi] is infinite for nu >= q - 1)
         q_p, nu_p = p.power.to(_DTYPE), p.nu.to(_DTYPE)
         e_log = torch.where(quad.rho_zero, _mean_log_at_zero(q_p, nu_p), e_log)
-        e_xi = torch.where(quad.rho_zero, torch.exp(_log_M_at_zero(q_p, nu_p + 2.0) - _log_M_at_zero(q_p, nu_p)), e_xi)
+        e_xi_zero = _exp_or_inf(_log_M_at_zero(q_p, nu_p + 2.0) - _log_M_at_zero(q_p, nu_p))
+        e_xi = torch.where(quad.rho_zero, e_xi_zero, e_xi)
     # (rho_1 - rho_2) E_1[xi], with 0 * inf = 0: E_1[xi] is infinite only on the boundary rho_1 = 0, where
     # rho_1 - rho_2 <= 0, so the term is -inf unless rho_1 = rho_2 (and the KL divergence is +inf)
     finite = torch.isfinite(e_xi)

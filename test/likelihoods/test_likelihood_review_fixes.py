@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Likelihoods (review of 2026-12-15): fixed multitask noise of a batch whose size is the number of tasks, gradients of
-the expected log-likelihood at missing targets and zero residuals.
+the expected log-likelihood at missing targets and zero residuals. Follow-up review: the fixed noise of fantasies.
 """
 
 import math
@@ -113,6 +113,50 @@ class TestExpectedLogProbGradients(BaseTestCase, unittest.TestCase):
                 i = 1 * t + 1  # row 1, task 1
                 ref = -0.5 * (sigma[1, 1].log() + math.log(2 * math.pi) - e_log + S[i, i] / sigma[1, 1])
                 self.assertAllClose(res[1].detach(), ref, rtol=1e-6, atol=1e-8)
+
+
+class TestFantasyFixedNoise(BaseTestCase, unittest.TestCase):
+    """The fixed noise of a fantasy likelihood with different training and fantasy layouts (follow-up review)."""
+
+    seed = 0
+
+    def test_concatenated_noise(self):
+        old_task, old_shared = torch.rand(2, 7) + 0.1, torch.rand(7) + 0.1
+        new_task, new_shared = torch.rand(2, 3) + 0.1, torch.rand(3) + 0.1
+        cases = [
+            (old_task, new_shared, {}, torch.cat([old_task, new_shared.expand(2, 3)], -1)),
+            (old_shared, new_task, {}, torch.cat([old_shared.expand(2, 7), new_task], -1)),
+            (old_shared, new_shared, {}, torch.cat([old_shared, new_shared], -1)),
+            # a batch of 4 fantasies of an unbatched model
+            (
+                old_task,
+                new_shared,
+                dict(train_batch_shape=torch.Size(), fantasy_batch_shape=torch.Size([4])),
+                torch.cat([old_task, new_shared.expand(2, 3)], -1).expand(4, 2, 10),
+            ),
+            # a batch of 2 models: `2 x 7` and `2 x 3` are one shared noise for each model
+            (
+                old_task,
+                new_task,
+                dict(train_batch_shape=torch.Size([2]), fantasy_batch_shape=torch.Size([2])),
+                torch.cat([old_task, new_task], -1),
+            ),
+            (
+                old_task.expand(2, 2, 7),  # one noise per task for each model
+                new_task,
+                dict(train_batch_shape=torch.Size([2]), fantasy_batch_shape=torch.Size([2])),
+                torch.cat([old_task.expand(2, 2, 7), new_task.unsqueeze(-2).expand(2, 2, 3)], -1),
+            ),
+        ]
+        for cls, extra in [
+            (qpytorch.likelihoods.MultitaskFixedNoiseGaussianLikelihood, {}),
+            (qpytorch.likelihoods.MultitaskFixedNoiseQExponentialLikelihood, dict(power=torch.tensor(1.5))),
+        ]:
+            for old, new, shapes, expected in cases:
+                likelihood = cls(num_tasks=2, noise=old, **extra)
+                fantasy = likelihood.get_fantasy_likelihood(noise=new, **shapes)
+                self.assertAllClose(fantasy.noise_covar.noise, expected, rtol=0, atol=0)
+                self.assertAllClose(likelihood.noise_covar.noise, old, rtol=0, atol=0)  # unchanged
 
 
 if __name__ == "__main__":

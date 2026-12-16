@@ -21,6 +21,7 @@ from torch import Tensor
 
 from ... import settings
 from ...likelihoods import qexponential_likelihood as consistent
+from ...distributions._observed import observed_covariance_mask, select_observed, warn_legacy_reduced_data
 from ..distributions import MultivariateQExponential, QExponential
 
 __all__ = [
@@ -58,15 +59,15 @@ class _QExponentialLikelihoodBase(consistent._QExponentialLikelihoodBase):
         nan_policy = settings.observation_nan_policy.value()
         if nan_policy == "mask":
             observed = settings.observation_nan_policy._get_observed(target, input.event_shape)
+            warn_legacy_reduced_data(input.power, observed)
+            flat = observed_covariance_mask(input, observed)
+            noise = select_observed(noise, input, observed)
+            target = select_observed(target, input, observed)
             input = MultivariateQExponential(
-                mean=input.mean[..., observed],
-                covariance_matrix=MaskedLinearOperator(
-                    input.lazy_covariance_matrix, observed.reshape(-1), observed.reshape(-1)
-                ),
+                mean=select_observed(input.mean, input, observed),
+                covariance_matrix=MaskedLinearOperator(input.lazy_covariance_matrix, flat, flat),
                 power=input.power,
             )
-            noise = noise[..., observed]
-            target = target[..., observed]
         elif nan_policy == "fill":
             missing = torch.isnan(target)
             target = settings.observation_nan_policy._fill_tensor(target)
@@ -113,14 +114,14 @@ class _QExponentialLikelihoodBase(consistent._QExponentialLikelihoodBase):
         nan_policy = settings.observation_nan_policy.value()
         if nan_policy == "mask":
             observed = settings.observation_nan_policy._get_observed(observations, marginal.event_shape)
+            warn_legacy_reduced_data(marginal.power, observed)
+            flat = observed_covariance_mask(marginal, observed)
+            observations = select_observed(observations, marginal, observed)
             marginal = MultivariateQExponential(
-                mean=marginal.mean[..., observed],
-                covariance_matrix=MaskedLinearOperator(
-                    marginal.lazy_covariance_matrix, observed.reshape(-1), observed.reshape(-1)
-                ),
+                mean=select_observed(marginal.mean, marginal, observed),
+                covariance_matrix=MaskedLinearOperator(marginal.lazy_covariance_matrix, flat, flat),
                 power=marginal.power,
             )
-            observations = observations[..., observed]
         elif nan_policy == "fill":
             missing = torch.isnan(observations)
             observations = settings.observation_nan_policy._fill_tensor(observations)
@@ -170,6 +171,14 @@ class QExponentialLikelihood(consistent.QExponentialLikelihood, _QExponentialLik
 
     .. note::
         This likelihood can be used for exact or approximate inference.
+
+    .. note::
+        With missing targets under :class:`~qpytorch.settings.observation_nan_policy` ``'mask'`` and
+        :math:`q \neq 2`, the expected log-likelihood and the marginal log density use the legacy law of the observed
+        coordinates, as in QPyTorch v0.2. This is a reduced-data approximation, not the marginal of the legacy law of
+        all the targets (the legacy laws are not the marginals of one another), and it comes with a
+        :class:`~qpytorch.utils.warnings.QEPInputWarning`. The consistent
+        :class:`qpytorch.likelihoods.QExponentialLikelihood` gives the exact likelihood of the observed targets.
 
     :param noise_prior: Prior for noise parameter :math:`\sigma^2`.
     :param noise_constraint: Constraint for noise parameter :math:`\sigma^2`.

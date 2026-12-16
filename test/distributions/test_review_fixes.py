@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Distributions: task-major multitask events, broadcast batches, scalar mixing laws, inference mode, rho = 0."""
+"""
+Distributions: task-major multitask events, broadcast batches, scalar mixing laws, inference mode, rho = 0, and
+(follow-up review) untilted laws whose tilt requires a gradient.
+"""
 
 import math
 import unittest
@@ -202,6 +205,70 @@ class TestMixingAtRhoZero(BaseTestCase, unittest.TestCase):
             lp.backward()
             self.assertTrue(bool(torch.isfinite(loc.grad)))
             loc.grad = None
+
+
+class TestDifferentiableZeroTilt(BaseTestCase, unittest.TestCase):
+    """An untilted law whose tilt requires a gradient keeps the derivatives at nu = rho = 0 (follow-up review)."""
+
+    seed = 0
+
+    def _zero(self, requires_grad=False):
+        return torch.tensor(0.0, dtype=torch.float64, requires_grad=requires_grad)
+
+    def test_log_normalizer(self):
+        q = torch.tensor(1.5, dtype=torch.float64)
+        nu, rho = self._zero(True), self._zero(True)
+        mixing = QExponentialMixing(q, nu=nu, rho=rho)
+        value = mixing.log_normalizer()
+        d_nu, d_rho = torch.autograd.grad(value, [nu, rho])
+        untilted = QExponentialMixing(q)
+        self.assertAlmostEqual(value.item(), 0.0, places=12)
+        # d log M / d nu = E[log xi] / 2, d log M / d rho = -E[xi] / 2 under the untilted law
+        self.assertAllClose(d_nu, 0.5 * untilted.mean_log, rtol=1e-8, atol=1e-10)
+        self.assertAllClose(d_rho, -0.5 * untilted.mean, rtol=1e-8, atol=1e-10)
+        h = 1e-6  # a positive-side finite difference in nu
+        fd_nu = QExponentialMixing(q, nu=self._zero() + h, rho=self._zero()).log_normalizer() / h
+        self.assertAllClose(d_nu, fd_nu, rtol=1e-4, atol=1e-6)
+        # without a gradient, the constant fast path
+        self.assertEqual(untilted.log_normalizer().item(), 0.0)
+
+    def test_kl_divergence(self):
+        for power in [0.8, 1.0, 1.5]:
+            q = torch.tensor(power, dtype=torch.float64)
+            params = [self._zero(True) for _ in range(4)]
+            kl = torch.distributions.kl_divergence(
+                QExponentialMixing(q, nu=params[0], rho=params[1]), QExponentialMixing(q, nu=params[2], rho=params[3])
+            )
+            self.assertAlmostEqual(kl.item(), 0.0, places=10)
+            grads = torch.autograd.grad(kl, params)
+            for grad in grads:  # the KL is minimal (zero) at equal laws: zero right derivatives, and no NaN at q <= 1
+                self.assertTrue(bool(torch.isfinite(grad)))
+                self.assertAlmostEqual(grad.item(), 0.0, places=8)
+            h = 1e-6  # a positive-side finite difference in the second law's nu
+            with torch.no_grad():
+                fd_nu = torch.distributions.kl_divergence(
+                    QExponentialMixing(q, nu=self._zero(), rho=self._zero()),
+                    QExponentialMixing(q, nu=self._zero() + h, rho=self._zero()),
+                ) / h
+            self.assertLess(abs(fd_nu.item()), 1e-4)
+
+    def test_distribution_values(self):
+        x = torch.tensor([-1.3, 0.0, 0.4], dtype=torch.float64)
+        loc, scale = torch.zeros(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)
+        for power in [0.8, 1.0, 1.5]:
+            q = torch.tensor(power, dtype=torch.float64)
+            nu, rho = self._zero(True), self._zero(True)
+            constant = QExponential(loc, scale, q)
+            differentiable = QExponential(loc, scale, q, nu=nu, rho=rho)
+            for name in ["log_prob", "cdf"]:
+                self.assertAllClose(getattr(differentiable, name)(x), getattr(constant, name)(x), rtol=1e-6, atol=1e-8)
+            # the entropy keeps its closed form; the gradient comes from the tilted computation
+            entropy = differentiable.entropy()
+            self.assertAllClose(entropy, constant.entropy(), rtol=1e-12, atol=1e-12)
+            self.assertAllClose(differentiable.rescalor, constant.rescalor, rtol=1e-8, atol=1e-10)
+            grads = torch.autograd.grad(entropy.sum() + differentiable.log_prob(x).sum(), [nu, rho], allow_unused=True)
+            self.assertIsNotNone(grads[0])
+            self.assertTrue(bool(torch.isfinite(grads[0])))
 
 
 if __name__ == "__main__":

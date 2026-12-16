@@ -15,6 +15,7 @@ from torch.distributions import Distribution, Normal
 from .. import settings
 from ..constraints import Interval
 from ..distributions import base_distributions, MultivariateNormal
+from ..distributions._observed import observed_covariance_mask, select_observed
 from ..priors import Prior
 from ..utils.warnings import GPInputWarning
 from .likelihood import Likelihood
@@ -51,14 +52,13 @@ class _GaussianLikelihoodBase(Likelihood):
         nan_policy = settings.observation_nan_policy.value()
         if nan_policy == "mask":
             observed = settings.observation_nan_policy._get_observed(target, input.event_shape)
+            flat = observed_covariance_mask(input, observed)
+            noise = select_observed(noise, input, observed)
+            target = select_observed(target, input, observed)
             input = MultivariateNormal(
-                mean=input.mean[..., observed],
-                covariance_matrix=MaskedLinearOperator(
-                    input.lazy_covariance_matrix, observed.reshape(-1), observed.reshape(-1)
-                ),
+                mean=select_observed(input.mean, input, observed),
+                covariance_matrix=MaskedLinearOperator(input.lazy_covariance_matrix, flat, flat),
             )
-            noise = noise[..., observed]
-            target = target[..., observed]
         elif nan_policy == "fill":
             missing = torch.isnan(target)
             target = settings.observation_nan_policy._fill_tensor(target)
@@ -90,13 +90,12 @@ class _GaussianLikelihoodBase(Likelihood):
         nan_policy = settings.observation_nan_policy.value()
         if nan_policy == "mask":
             observed = settings.observation_nan_policy._get_observed(observations, marginal.event_shape)
+            flat = observed_covariance_mask(marginal, observed)
+            observations = select_observed(observations, marginal, observed)
             marginal = MultivariateNormal(
-                mean=marginal.mean[..., observed],
-                covariance_matrix=MaskedLinearOperator(
-                    marginal.lazy_covariance_matrix, observed.reshape(-1), observed.reshape(-1)
-                ),
+                mean=select_observed(marginal.mean, marginal, observed),
+                covariance_matrix=MaskedLinearOperator(marginal.lazy_covariance_matrix, flat, flat),
             )
-            observations = observations[..., observed]
         elif nan_policy == "fill":
             missing = torch.isnan(observations)
             observations = settings.observation_nan_policy._fill_tensor(observations)

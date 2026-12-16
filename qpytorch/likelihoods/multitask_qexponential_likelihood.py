@@ -35,7 +35,7 @@ from .qexponential_likelihood import (
 )
 from ..priors import Prior
 from ..utils.warnings import QEPInputWarning
-from .multitask_gaussian_likelihood import _fixed_multitask_noise_covar
+from .multitask_gaussian_likelihood import _fantasy_fixed_noise, _fixed_multitask_noise_covar
 from .noise_models import FixedNoise, MultitaskHomoskedasticNoise, Noise
 
 
@@ -467,7 +467,16 @@ class MultitaskFixedNoiseQExponentialLikelihood(_MultitaskQExponentialLikelihood
             )
         self.second_noise_covar.initialize(noise=value)
 
+    # the fantasy noise is read against the batch shapes of the training and fantasy outputs (see ExactQEP)
+    _fantasy_noise_needs_batch_shapes = True
+
     def get_fantasy_likelihood(self, **kwargs: Any) -> "MultitaskFixedNoiseQExponentialLikelihood":
+        r"""
+        The likelihood of a fantasy model with the fixed noise of the training points followed by `noise`, the noise
+        of the fantasy points. Each noise is shared by the tasks (`... x n`) or given for each task (`... x t x n`);
+        `train_batch_shape` and `fantasy_batch_shape` (the batch shapes of the outputs, passed by the fantasy
+        methods) tell a batch dimension from a task dimension.
+        """
         if "noise" not in kwargs:
             raise RuntimeError("MultitaskFixedNoiseQExponentialLikelihood.fantasize requires a `noise` kwarg")
         old_noise_covar = self.noise_covar
@@ -475,11 +484,14 @@ class MultitaskFixedNoiseQExponentialLikelihood(_MultitaskQExponentialLikelihood
         fantasy_liklihood = deepcopy(self)
         self.noise_covar = old_noise_covar
 
-        old_noise = old_noise_covar.noise
-        new_noise = kwargs.get("noise")
-        if old_noise.dim() != new_noise.dim():
-            old_noise = old_noise.expand(*new_noise.shape[:-1], old_noise.shape[-1])
-        fantasy_liklihood.noise_covar = FixedNoise(noise=torch.cat([old_noise, new_noise], -1))
+        noise = _fantasy_fixed_noise(
+            old_noise_covar.noise,
+            kwargs.get("noise"),
+            self.num_tasks,
+            kwargs.get("train_batch_shape"),
+            kwargs.get("fantasy_batch_shape"),
+        )
+        fantasy_liklihood.noise_covar = FixedNoise(noise=noise)
         return fantasy_liklihood
 
     def _shaped_noise_covar(

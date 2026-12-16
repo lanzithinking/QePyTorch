@@ -38,7 +38,7 @@ def _interleaved(dist):
     return dist
 from ..likelihoods import _QExponentialLikelihoodBase
 from ..utils.warnings import QEPInputWarning
-from .exact_prediction_strategies import posterior_mixing_kwargs, prediction_strategy
+from .exact_prediction_strategies import _fantasy_likelihood, posterior_mixing_kwargs, prediction_strategy
 from .qep import QEP
 
 
@@ -220,19 +220,22 @@ class ExactQEP(QEP):
                 f"same dimension as or one more dimension than the input batch shape ({input_batch_shape})"
             )
 
-        # Check whether we can properly broadcast batch dimensions
+        # Resolve the batch shapes of the joint data: the broadcast of the model batch shape with the input and the
+        # target batch shapes (a singleton fantasy batch dimension takes the size of the model batch dimension)
         try:
-            torch.broadcast_shapes(model_batch_shape, target_batch_shape)
+            target_batch_shape = torch.broadcast_shapes(model_batch_shape, target_batch_shape)
         except RuntimeError:
             raise RuntimeError(
                 f"Model batch shape ({model_batch_shape}) and target batch shape "
                 f"({target_batch_shape}) are not broadcastable."
             )
-
-        if len(model_batch_shape) > len(input_batch_shape):
-            input_batch_shape = model_batch_shape
-        if len(model_batch_shape) > len(target_batch_shape):
-            target_batch_shape = model_batch_shape
+        try:
+            input_batch_shape = torch.broadcast_shapes(model_batch_shape, input_batch_shape)
+        except RuntimeError:
+            raise RuntimeError(
+                f"Model batch shape ({model_batch_shape}) and input batch shape "
+                f"({input_batch_shape}) are not broadcastable."
+            )
 
         # If input has no fantasy batch dimension but target does, we can save memory and computation by not
         # computing the covariance for each element of the batch. Therefore we don't expand the inputs to the
@@ -273,7 +276,9 @@ class ExactQEP(QEP):
         self.train_targets = old_train_targets
         self.likelihood = old_likelihood
 
-        new_model.likelihood = old_likelihood.get_fantasy_likelihood(**fantasy_kwargs)
+        new_model.likelihood = _fantasy_likelihood(
+            old_likelihood, model_batch_shape, target_batch_shape, **fantasy_kwargs
+        )
         new_model.prediction_strategy = old_pred_strat.get_fantasy_strategy(
             inputs, targets, full_inputs, full_targets, full_output, **fantasy_kwargs
         )

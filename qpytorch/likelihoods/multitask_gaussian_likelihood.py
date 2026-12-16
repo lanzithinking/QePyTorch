@@ -42,6 +42,36 @@ def _has_task_dim(noise: Tensor, batch_shape: torch.Size, num_tasks: int) -> boo
     return False
 
 
+def _fantasy_fixed_noise(
+    old_noise: Tensor,
+    new_noise: Tensor,
+    num_tasks: int,
+    train_batch_shape: Optional[torch.Size] = None,
+    fantasy_batch_shape: Optional[torch.Size] = None,
+) -> Tensor:
+    r"""
+    The fixed noise of a fantasy model: the noise of the training points (`old_noise`) followed by that of the
+    fantasy points (`new_noise`) along the points. Each is one variance per point (`... x n`), shared by the tasks, or
+    one per point and task (`... x t x n`), read against the batch shape of its outputs (`train_batch_shape`,
+    `fantasy_batch_shape`; unbatched outputs if not given) as in :func:`_fixed_multitask_noise_covar`. If either has a
+    task dimension, the result does (`... x t x (n + m)`, with all its batch dimensions).
+    """
+    train_batch_shape = torch.Size() if train_batch_shape is None else torch.Size(train_batch_shape)
+    fantasy_batch_shape = torch.Size() if fantasy_batch_shape is None else torch.Size(fantasy_batch_shape)
+    old_task = _has_task_dim(old_noise, train_batch_shape, num_tasks)
+    new_task = _has_task_dim(new_noise, fantasy_batch_shape, num_tasks)
+    if not (old_task or new_task):  # both shared by the tasks
+        batch_shape = torch.broadcast_shapes(old_noise.shape[:-1], new_noise.shape[:-1])
+        return torch.cat([old_noise.expand(*batch_shape, -1), new_noise.expand(*batch_shape, -1)], -1)
+    old_noise = old_noise if old_task else old_noise.unsqueeze(-2)
+    new_noise = new_noise if new_task else new_noise.unsqueeze(-2)
+    # every batch dimension explicit, so that the task dimension is read as such
+    batch_shape = torch.broadcast_shapes(old_noise.shape[:-2], new_noise.shape[:-2], fantasy_batch_shape)
+    old_noise = old_noise.expand(*batch_shape, num_tasks, old_noise.shape[-1])
+    new_noise = new_noise.expand(*batch_shape, num_tasks, new_noise.shape[-1])
+    return torch.cat([old_noise, new_noise], -1)
+
+
 def _fixed_multitask_noise_covar(
     likelihood: Likelihood,
     base_shape: torch.Size,
@@ -449,7 +479,16 @@ class MultitaskFixedNoiseGaussianLikelihood(_MultitaskGaussianLikelihoodBase):
             )
         self.second_noise_covar.initialize(noise=value)
 
+    # the fantasy noise is read against the batch shapes of the training and fantasy outputs (see ExactQEP)
+    _fantasy_noise_needs_batch_shapes = True
+
     def get_fantasy_likelihood(self, **kwargs: Any) -> "MultitaskFixedNoiseGaussianLikelihood":
+        r"""
+        The likelihood of a fantasy model with the fixed noise of the training points followed by `noise`, the noise
+        of the fantasy points. Each noise is shared by the tasks (`... x n`) or given for each task (`... x t x n`);
+        `train_batch_shape` and `fantasy_batch_shape` (the batch shapes of the outputs, passed by the fantasy
+        methods) tell a batch dimension from a task dimension.
+        """
         if "noise" not in kwargs:
             raise RuntimeError("MultitaskFixedNoiseGaussianLikelihood.fantasize requires a `noise` kwarg")
         old_noise_covar = self.noise_covar
@@ -457,11 +496,14 @@ class MultitaskFixedNoiseGaussianLikelihood(_MultitaskGaussianLikelihoodBase):
         fantasy_liklihood = deepcopy(self)
         self.noise_covar = old_noise_covar
 
-        old_noise = old_noise_covar.noise
-        new_noise = kwargs.get("noise")
-        if old_noise.dim() != new_noise.dim():
-            old_noise = old_noise.expand(*new_noise.shape[:-1], old_noise.shape[-1])
-        fantasy_liklihood.noise_covar = FixedGaussianNoise(noise=torch.cat([old_noise, new_noise], -1))
+        noise = _fantasy_fixed_noise(
+            old_noise_covar.noise,
+            kwargs.get("noise"),
+            self.num_tasks,
+            kwargs.get("train_batch_shape"),
+            kwargs.get("fantasy_batch_shape"),
+        )
+        fantasy_liklihood.noise_covar = FixedGaussianNoise(noise=noise)
         return fantasy_liklihood
 
     def _shaped_noise_covar(
