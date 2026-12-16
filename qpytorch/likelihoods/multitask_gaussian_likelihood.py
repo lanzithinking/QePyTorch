@@ -21,6 +21,7 @@ from torch import Tensor
 from torch.distributions import Normal
 
 from ..constraints import GreaterThan, Interval
+from ..utils.quadrature import _uses_mixing
 from ..distributions import base_distributions, MultitaskMultivariateNormal, Distribution
 from ..lazy import LazyEvaluatedKernelTensor
 from ..likelihoods import _GaussianLikelihoodBase, Likelihood
@@ -197,6 +198,11 @@ class _MultitaskGaussianLikelihoodBase(_GaussianLikelihoodBase):
             :math:`\mathbf D_{t} \otimes \mathbf I_{n}` and :math:`\sigma^{2} \mathbf I_{nt}` added.
         """
         mean, covar = function_dist.mean, function_dist.lazy_covariance_matrix
+        if _uses_mixing(function_dist):
+            raise NotImplementedError(
+                "The marginal of a consistent Q-EP input (q < 2) with Gaussian noise, which does not scale with the "
+                "mixing variable, is not a multitask Q-EP: use MultitaskQExponentialLikelihood, or the log marginal."
+            )
 
         # ensure that sumKroneckerLT is actually called
         if isinstance(covar, LazyEvaluatedKernelTensor):

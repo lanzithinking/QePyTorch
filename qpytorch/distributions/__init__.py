@@ -9,10 +9,17 @@ from gpytorch.distributions.multitask_multivariate_normal import MultitaskMultiv
 from gpytorch.distributions.multivariate_normal import MultivariateNormal
 
 # NOTE: the order matters (qpytorch.priors imports the distributions before Power is defined)
-from .qexponential_mixing import LogMTable, QExponentialMixing, qexponential_kappa, sample_qexponential_mixing
+from .qexponential_mixing import (
+    LogMTable,
+    QExponentialMixing,
+    qexponential_kappa,
+    qexponential_mixing_icdf,
+    sample_qexponential_mixing,
+)
 from .qexponential import QExponential
 from .multivariate_qexponential import MultivariateQExponential
 from .multitask_multivariate_qexponential import MultitaskMultivariateQExponential
+from .noisy_multivariate_qexponential import NoisyMultivariateQExponential
 from .local_qexponential import LocalQExponential
 from .delta import Delta
 from .power import Power
@@ -34,6 +41,7 @@ __all__ = [
     "MultitaskMultivariateNormal",
     "MultivariateQExponential",
     "MultitaskMultivariateQExponential",
+    "NoisyMultivariateQExponential",
     "QExponentialMixing",
     "LocalQExponential",
     "LogMTable",
@@ -41,6 +49,7 @@ __all__ = [
     "base_distributions",
     "qexponential_kappa",
     "sample_qexponential_mixing",
+    "qexponential_mixing_icdf",
 ]
 
 # The Legacy-prefixed names of the QPyTorch 0.3 development versions; the legacy Q-EP is in qpytorch.legacy.

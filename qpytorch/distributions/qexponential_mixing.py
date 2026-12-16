@@ -50,6 +50,21 @@ Exact draws of the untilted law (:func:`sample_qexponential_mixing`) use one of 
   :math:`\xi^{-1}=108\,G_{5/6}G_{7/6}`; for :math:`q=1/2`, :math:`\xi^{-1}=2048\,G_{3/4}G_1G_{5/4}`; for
   :math:`q=4/3`, :math:`\xi^{-1}=\sqrt2\,(\frac{27}4B\,G_{11/12})^{1/2}` with :math:`B\sim\mathrm{Beta}(\frac7{12},
   \frac16)`. By default the product is used where it is faster than rejection (:math:`q=1,2/3,1/2`).
+
+Fast draws without gradients (:meth:`QExponentialMixing.sample`, :func:`sample_qexponential_mixing` with a tilt, and
+:func:`qexponential_mixing_icdf`, as needed by Gibbs and white-noise MCMC samplers) do not place quadrature nodes:
+
+* for :math:`q=1`, :math:`\xi\sim F_1^{(\nu,\rho)}` is generalized inverse Gaussian,
+  :math:`\mathrm{GIG}(\nu/2-1,\rho,1/4)` (density proportional to
+  :math:`\xi^{\nu/2-2}e^{-(\rho\xi+1/(4\xi))/2}`), and is drawn exactly by the rejection sampler of Devroye (2014),
+  whose rejection rate is bounded uniformly in the tilt;
+* otherwise the inverse CDF is computed on the cached table of :math:`\log p(s)` (:math:`2^{14}` nodes): with the log
+  density linear between the table nodes it uses (about 32 per standard deviation of :math:`\log\xi` in the bulk;
+  at most 2048 for one law, 768 for each law of a batch), the density is exponential on each cell and the CDF and its
+  inverse are in closed form. Laws narrower than the table spacing (:math:`\nu` of the order of :math:`10^4` to
+  :math:`10^5` or more) are refined on their own window. The CDF errors are at most about :math:`5\times10^{-5}`
+  (:math:`10^{-8}` for the untilted law, on every table node), below those of the inverse of the 192-node quadrature
+  CDF (about :math:`10^{-4}`), which :meth:`QExponentialMixing.rsample` keeps for its implicit gradients.
 """
 
 from __future__ import annotations
@@ -57,8 +72,9 @@ from __future__ import annotations
 import math
 from fractions import Fraction
 from numbers import Number
-from typing import Callable, Optional, Tuple, Union
+from typing import Callable, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 from torch import Tensor
 from torch.distributions import constraints
@@ -74,6 +90,7 @@ __all__ = [
     "qexponential_kappa",
     "qexponential_inverse_moment",
     "sample_qexponential_mixing",
+    "qexponential_mixing_icdf",
     "LogMTable",
 ]
 
@@ -100,7 +117,7 @@ def _as_power(power: Union[Tensor, Number]) -> Tensor:
 
 
 def _is_two(power: Tensor) -> bool:
-    return bool(power.detach().double().sub(2.0).abs() < 1e-12)
+    return abs(float(power.detach()) - 2.0) < 1e-12
 
 
 def _check_power(power: Tensor) -> None:
@@ -359,16 +376,19 @@ def _s_range(q: float) -> Tuple[float, float, float, float]:
 # --------------------------------------------------------------------------------------------------------------------
 _TABLE_CACHE: dict = {}
 _NUM_TABLE = 16384
+_NUM_FAR = 2048  # nodes of the table of the far-left correction of log p
 
 
 class _LogDensityTable:
     r"""
     :math:`\log p(s)` and :math:`\frac{d}{ds}\log p(s)` tabulated on a sinh-mapped grid in :math:`s=\log\xi`
     (cached per power), with cubic Hermite interpolation in between. Used in place of the direct evaluation when
-    no gradient with respect to the power is needed.
+    no gradient with respect to the power is needed. Outside the table (strongly tilted laws and posteriors), the
+    density is evaluated directly.
     """
 
     def __init__(self, q: float, device):
+        self.q = q
         s_lo, s_mid, scale, s_hi = _s_range(q)
         self.s_lo, self.s_mid, self.scale, self.s_hi = s_lo, s_mid, scale, s_hi
         self.x0 = math.asinh((s_lo - s_mid) / scale)
@@ -383,6 +403,93 @@ class _LogDensityTable:
         self.s = s.detach()
         self.lp = lp.detach()
         self.dlp = dlp.detach()
+        # for the grids of tilted laws (_TableGrid, _NumpyLaw)
+        self.xi = torch.exp(self.s)
+        self.s_xi = torch.stack([self.s, self.xi])
+        self._numpy = None
+        self._lists = None
+        self._setup_far_left(device)
+
+    def _setup_far_left(self, device) -> None:
+        r"""
+        Left of the table, :math:`\log p` is the leading term of the left tail of the positive :math:`a`-stable law
+        (:math:`a=q/2`, :math:`t=2^{2/q-1}\xi`, :math:`b=a/(1-a)`, :math:`\sigma=(1-a)a^bt^{-b}`),
+        :math:`f_a(t)\approx\frac{a^{1/(2(1-a))}}{\sqrt{2\pi(1-a)}}t^{-(2-a)/(2(1-a))}e^{-\sigma}` (exact for
+        :math:`q=1`), plus a correction :math:`g`: tabulated (cubic Hermite, from the direct density) down to where
+        :math:`\sigma=10^5`, and :math:`g\propto1/\sigma` further left (its next term is below the precision of
+        :math:`\log p`). Fast, and of full relative precision where the exponent of the direct integral is huge
+        (strongly tilted laws).
+        """
+        q, a = self.q, self.q / 2.0
+        b = a / (1.0 - a)
+        c0 = (1.0 - a) * a**b
+        const = (0.5 / (1.0 - a)) * math.log(a) - 0.5 * math.log(2.0 * math.pi * (1.0 - a))
+        const += math.lgamma(1.5) - math.lgamma(1.0 + 1.0 / q)
+        self._far = (b, c0, 0.5 - (2.0 - a) / (2.0 * (1.0 - a)), const, (2.0 / q - 1.0) * math.log(2.0))
+        self._s_cut = min(-(math.log(1e5) - math.log(c0)) / b - self._far[4], self.s_lo)
+        n = _NUM_FAR
+        with torch.inference_mode(False), torch.enable_grad():
+            v = torch.linspace(self._s_cut, self.s_lo, n, dtype=_DTYPE, device=device).requires_grad_(True)
+            lp = log_qexponential_mixing_density(v, torch.tensor(q, dtype=_DTYPE, device=device))
+            (dlp,) = torch.autograd.grad(lp.sum(), v)
+        v = v.detach()
+        self._g = lp.detach() - self._leading(v)
+        self._dg = dlp.detach() - self._leading_slope(v)
+        self._hg = (self.s_lo - self._s_cut) / (n - 1)
+        self._g_cut = float(self._g[0])
+
+    def _leading(self, s: Tensor) -> Tensor:
+        b, c0, k, const, shift = self._far
+        log_t = s + shift
+        return k * log_t + const - c0 * torch.exp(-b * log_t)
+
+    def _leading_slope(self, s: Tensor) -> Tensor:
+        b, c0, k, _, shift = self._far
+        return k + b * c0 * torch.exp(-b * (s + shift))
+
+    def _correction(self, s: Tensor, slope: bool = False) -> Tensor:
+        r"""The correction :math:`g` (or its derivative) left of the table."""
+        tail = self._g_cut * torch.exp(self._far[0] * (s - self._s_cut).clamp_max(0.0))  # g ~ 1/sigma
+        if slope:
+            tail = self._far[0] * tail
+        if self._hg <= 0:
+            return tail
+        x = ((s.detach() - self._s_cut) / self._hg).clamp(0.0, _NUM_FAR - 1.0)
+        j = torch.floor(x).long().clamp(0, _NUM_FAR - 2)
+        t = (s - self._s_cut) / self._hg - j
+        h = self._hg
+        g0, g1, d0, d1 = self._g[j], self._g[j + 1], self._dg[j], self._dg[j + 1]
+        if slope:
+            res = (6 * t * t - 6 * t) * (g0 - g1) / h + (3 * t * t - 4 * t + 1) * d0 + (3 * t * t - 2 * t) * d1
+        else:
+            t2, t3 = t * t, t * t * t
+            res = (2 * t3 - 3 * t2 + 1) * g0 + (t3 - 2 * t2 + t) * h * d0 + (-2 * t3 + 3 * t2) * g1 + (t3 - t2) * h * d1
+        return torch.where(s.detach() >= self._s_cut, res, tail)
+
+    def slope(self, s: Tensor) -> Tensor:
+        r""":math:`\frac{d}{ds}\log p(s)` (no gradient): interpolated in the table, the far-left form left of it."""
+        s = s.detach().to(_DTYPE)
+        x = torch.asinh((s - self.s_mid) / self.scale)
+        j = torch.floor((x - self.x0) / self.hx).long().clamp(0, _NUM_TABLE - 2)
+        s0, s1 = self.s[j], self.s[j + 1]
+        h = s1 - s0
+        t = (s - s0) / h
+        res = (
+            (6 * t * t - 6 * t) * (self.lp[j] - self.lp[j + 1]) / h
+            + (3 * t * t - 4 * t + 1) * self.dlp[j]
+            + (3 * t * t - 2 * t) * self.dlp[j + 1]
+        )
+        left = s < self.s_lo
+        if bool(left.any()):
+            res = res.index_put((left,), self._leading_slope(s[left]) + self._correction(s[left], slope=True))
+        right = s > self.s_hi
+        if bool(right.any()):
+            with torch.inference_mode(False), torch.enable_grad():
+                v = s[right].clone().requires_grad_(True)
+                lp = log_qexponential_mixing_density(v, torch.tensor(self.q, dtype=_DTYPE, device=s.device))
+                (g,) = torch.autograd.grad(lp.sum(), v)
+            res = res.index_put((right,), g.detach())
+        return res
 
     def __call__(self, s: Tensor) -> Tensor:
         x = torch.asinh((s.detach() - self.s_mid) / self.scale)
@@ -397,7 +504,67 @@ class _LogDensityTable:
             + (-2 * t3 + 3 * t2) * self.lp[j + 1]
             + (t3 - t2) * h * self.dlp[j + 1]
         )
-        return torch.where(s < self.s_lo, -math.inf, res)
+        out = (s < self.s_lo) | (s > self.s_hi)
+        if bool(out.any()):
+            res = res.index_put((out,), self.direct(s[out]))
+        return res
+
+    def direct(self, s: Tensor) -> Tensor:
+        """:math:`\log p(s)` outside the table: the far-left form left of it, evaluated directly right of it."""
+        s = s.to(_DTYPE)
+        left = s < self.s_lo
+        if bool(left.all()):
+            return self._leading(s) + self._correction(s)
+        res = log_qexponential_mixing_density(s, torch.tensor(self.q, dtype=_DTYPE, device=s.device))
+        if bool(left.any()):
+            res = torch.where(left, self._leading(s) + self._correction(s), res)
+        return res
+
+    def numpy(self) -> dict:
+        r"""NumPy views of the nodes, :math:`\log p` and :math:`e^s`, and the interpolant in NumPy (CPU tables only)."""
+        if self._numpy is None:
+            s, lp, dlp = self.s.numpy(), self.lp.numpy(), self.dlp.numpy()
+
+            def interpolate(v: np.ndarray) -> np.ndarray:
+                x = np.arcsinh((v - self.s_mid) / self.scale)
+                j = np.clip(np.floor((x - self.x0) / self.hx).astype(np.int64), 0, _NUM_TABLE - 2)
+                h = s[j + 1] - s[j]
+                t = (v - s[j]) / h
+                t2, t3 = t * t, t * t * t
+                res = (
+                    (2 * t3 - 3 * t2 + 1) * lp[j]
+                    + (t3 - 2 * t2 + t) * h * dlp[j]
+                    + (-2 * t3 + 3 * t2) * lp[j + 1]
+                    + (t3 - t2) * h * dlp[j + 1]
+                )
+                out = (v < self.s_lo) | (v > self.s_hi)
+                if out.any():
+                    res = np.where(out, 0.0, res)
+                    res[out] = self.direct(torch.from_numpy(np.ascontiguousarray(v[out]))).numpy()
+                return res
+
+            self._numpy = {"s": s, "lp": lp, "xi": self.xi.numpy(), "interpolate": interpolate}
+        return self._numpy
+
+    def log_density_float(self, s: float) -> float:
+        """:math:`\\log p(s)` at one point, with Python floats (for the scalar moves of MCMC samplers)."""
+        if self._lists is None:
+            self._lists = (self.s.tolist(), self.lp.tolist(), self.dlp.tolist())
+        if not self.s_lo <= s <= self.s_hi:
+            return float(self.direct(torch.tensor([s], dtype=_DTYPE))) if math.isfinite(s) else -math.inf
+        nodes, lp, dlp = self._lists
+        x = math.asinh((s - self.s_mid) / self.scale)
+        j = min(max(int(math.floor((x - self.x0) / self.hx)), 0), _NUM_TABLE - 2)
+        h = nodes[j + 1] - nodes[j]
+        t = (s - nodes[j]) / h
+        t2 = t * t
+        t3 = t2 * t
+        return (
+            (2 * t3 - 3 * t2 + 1) * lp[j]
+            + (t3 - 2 * t2 + t) * h * dlp[j]
+            + (-2 * t3 + 3 * t2) * lp[j + 1]
+            + (t3 - t2) * h * dlp[j + 1]
+        )
 
 
 def _log_density_table(q: float, device) -> _LogDensityTable:
@@ -477,8 +644,10 @@ class _TiltedQuadrature:
             nodes, log_ds = self._place_nodes(_placement_power(q), nu_f.detach(), rho_f.detach(), device)
 
         log_p = _log_p(nodes, q)
-        log_int = 0.5 * nu_f.unsqueeze(-1) * nodes - 0.5 * rho_f.unsqueeze(-1) * torch.exp(nodes) + log_p + log_ds
+        tilt = 0.5 * rho_f.unsqueeze(-1) * torch.exp(nodes.clamp_max(_S_MAX))  # nodes above _S_MAX: rho = 0 only
+        log_int = 0.5 * nu_f.unsqueeze(-1) * nodes - tilt + log_p + log_ds
         self.batch_shape = batch_shape
+        self._cdf = None  # set only for the shared constant quadratures (see _untilted_quadrature)
         self.nodes = nodes.reshape(*batch_shape, -1)
         self.log_ds = log_ds.reshape(*batch_shape, -1)
         self.log_integrand = log_int.reshape(*batch_shape, -1)
@@ -512,7 +681,10 @@ class _TiltedQuadrature:
         psi = 0.5 * nu.unsqueeze(-1) * pilot - 0.5 * rho.unsqueeze(-1) * torch.exp(pilot) + log_p_pilot  # B x P
         psi = torch.where(torch.isfinite(psi), psi, torch.full_like(psi, -math.inf))
         psi_max, j_max = psi.max(dim=-1)
-        keep = psi > (psi_max.unsqueeze(-1) - _TAIL_DROP)
+        keep = psi >= (psi_max.unsqueeze(-1) - _TAIL_DROP)
+        # mass at an end of the table (a strong tilt rho, or rho = 0 with nu close to q + 1): see _open_window
+        open_left = keep[:, 0]
+        open_right = (keep[:, -1] & (rho == 0) & ~open_left).nonzero().squeeze(-1).tolist()
         idx = torch.arange(P, device=device).expand(B, -1)
         j_lo = torch.where(keep, idx, torch.full_like(idx, P)).min(-1).values.sub(1).clamp_min(0)
         j_hi = torch.where(keep, idx, torch.full_like(idx, -1)).max(-1).values.add(1).clamp_max(P - 1)
@@ -540,6 +712,16 @@ class _TiltedQuadrature:
         win_lo = torch.minimum(win_lo, s0 - 12.0 * width)
         win_hi = torch.maximum(win_hi, s0 + 12.0 * width).clamp_max(_S_MAX)
         win_lo = torch.maximum(win_lo, torch.full_like(win_lo, s_lo))
+        if bool(open_left.any()):  # all at once
+            b = open_left.nonzero().squeeze(-1)
+            mode, sd, lo, hi = (t.to(device) for t in _left_windows(float(q), nu[b].detach(), rho[b].detach()))
+            s0[b], width[b], win_lo[b], win_hi[b] = mode, sd.clamp(1e-10, 50.0), lo, hi
+        for b in open_right:
+            try:
+                _, mode, sd, lo, hi, _ = _open_window(float(q), float(nu[b]), float(rho[b]))
+            except ValueError:  # improper (nu >= q + 1): log M = +inf in closed form at rho = 0
+                continue
+            s0[b], width[b], win_lo[b], win_hi[b] = mode, min(max(sd, 1e-10), 50.0), lo, hi
 
         # sinh-mapped nodes s = s0 + w sinh(x), x uniform (trapezoidal rule in x)
         xl = torch.asinh((win_lo - s0) / width)
@@ -596,8 +778,21 @@ class _TiltedQuadrature:
         return nodes, log_w
 
     def cdf_nodes(self) -> Tensor:
+        if self._cdf is not None:
+            return self._cdf
         w = torch.exp(self.log_weights())
         return torch.cumsum(w, dim=-1) - 0.5 * w
+
+    def expand(self, batch_shape: torch.Size) -> "_TiltedQuadrature":
+        """The same quadrature for a law of shape `()` repeated over `batch_shape` (views, no copies)."""
+        new = _TiltedQuadrature.__new__(_TiltedQuadrature)
+        new.batch_shape = torch.Size(batch_shape)
+        for name in ("nodes", "log_ds", "log_integrand"):
+            setattr(new, name, getattr(self, name).expand(*batch_shape, -1))
+        for name in ("_log_Z", "rho_zero", "log_M"):
+            setattr(new, name, getattr(self, name).expand(batch_shape))
+        new._cdf = None if self._cdf is None else self._cdf.expand(*batch_shape, -1)
+        return new
 
     def icdf(self, u: Tensor) -> Tensor:
         r"""
@@ -612,6 +807,814 @@ class _TiltedQuadrature:
         s0, s1 = self.nodes.gather(-1, j - 1), self.nodes.gather(-1, j)
         frac = ((values - c0) / (c1 - c0).clamp_min(1e-300)).clamp(0.0, 1.0)
         return _batch_first(s0 + frac * (s1 - s0), sample_shape)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# fast draws without gradients: shared untilted quadratures, inverse CDF on the table, exact draws for q = 1
+# --------------------------------------------------------------------------------------------------------------------
+_UNTILTED_CACHE: dict = {}
+
+
+def _untilted_quadrature(q: float, device) -> _TiltedQuadrature:
+    """
+    The quadrature of the untilted law :math:`F_q` (batch shape `()`, constant, with its CDF at the nodes), built
+    once per power and device. Its values are those of a new :class:`_TiltedQuadrature` at :math:`\\nu=\\rho=0`.
+    """
+    key = ("quadrature", round(q, 15), str(device))
+    quad = _UNTILTED_CACHE.get(key)
+    if quad is None:
+        if len(_UNTILTED_CACHE) > 32:
+            _UNTILTED_CACHE.clear()
+        with torch.inference_mode(False), torch.no_grad():
+            zero = torch.zeros((), dtype=_DTYPE, device=device)
+            quad = _TiltedQuadrature(torch.tensor(q, dtype=_DTYPE, device=device), zero, zero)
+            quad._cdf = quad.cdf_nodes()
+        _UNTILTED_CACHE[key] = quad
+    return quad
+
+
+_GRID_MAX_NODES = 2048  # nodes of the table grid of one law
+_GRID_MAX_NODES_BATCH = 768  # nodes per law of the table grid of a batch of laws
+_GRID_NODES_PER_SD = 32.0  # nodes per standard deviation of log(xi) at the mode in the core (fewer for wide laws)
+_GRID_MIN_K = 256  # nodes in the core at least
+_GRID_CORE_DROP = 20.0  # the core: where the log density is within this of its maximum
+_GRID_TAIL_NODES = 64  # nodes on each tail (outside the core) at most
+_GRID_MIN_NODES = 24  # nodes a grid needs where the log density is within 2 of its maximum (~6 per sd)
+_NARROW_NODES = 512  # nodes on the window of a law too narrow for the table
+
+
+class _PiecewiseExponential:
+    r"""
+    A batch of laws of :math:`s` whose log density :math:`\psi` is known at nodes (`B x K`, nondecreasing; repeated
+    nodes make empty cells) and is linear in between, so that the density is exponential on each cell and the CDF
+    and its inverse are in closed form. The mass of a cell of width :math:`h` with :math:`\psi=a,b` at its ends is
+    :math:`h` times the logarithmic mean :math:`(e^b-e^a)/(b-a)`.
+    """
+
+    def __init__(self, s: Tensor, psi: Tensor):
+        self.psi_max = psi.max(-1, keepdim=True).values
+        dens = torch.exp(psi - self.psi_max)
+        lo, hi = dens[..., :-1], dens[..., 1:]
+        d = torch.nan_to_num(psi[..., 1:] - psi[..., :-1], nan=1.0, posinf=math.inf, neginf=-math.inf)
+        width = s[..., 1:] - s[..., :-1]
+        mass = width * torch.where(d.abs() < 1e-6, 0.5 * (lo + hi), (hi - lo) / d)
+        self.cum = torch.cumsum(mass, dim=-1)
+        self.s, self.psi, self.width, self.mass, self.d = s, psi, width, mass, d
+
+    def icdf(self, u: Tensor) -> Tensor:
+        """:math:`s` at the probabilities `u` (B x S); differentiable in `u`."""
+        ut = u * self.cum[..., -1:]
+        c = torch.searchsorted(self.cum, ut.detach().contiguous()).clamp_max(self.cum.shape[-1] - 1)
+        mass = self.mass.gather(-1, c).clamp_min(1e-300)
+        f = ((ut - self.cum.gather(-1, c) + mass) / mass).clamp(0.0, 1.0)  # fraction of the cell mass below
+        # on the cell, the density is proportional to exp(e x), x in (0, 1), e = -|d| <= 0, read from its higher
+        # end: x = log1p(f expm1(e)) / e
+        d = self.d.gather(-1, c)
+        up = d > 0
+        e = -d.abs()
+        small = e > -1e-8
+        e = torch.where(small, -torch.ones_like(e), e)
+        f = torch.where(up, 1.0 - f, f)
+        x = torch.where(small, f, torch.log1p(f * torch.expm1(e)) / e).clamp(0.0, 1.0)
+        x = torch.where(up, 1.0 - x, x)
+        return self.s.gather(-1, c) + x * self.width.gather(-1, c)
+
+
+class _TableGrid(_PiecewiseExponential):
+    r"""
+    A batch of tilted laws :math:`F_q^{(\nu,\rho)}` on the nodes of the cached table of :math:`\log p(s)`, for
+    inverse-CDF draws without placing quadrature nodes. The log density :math:`\psi(s)=\nu s/2-\rho e^s/2+\log p(s)`
+    is evaluated at table nodes in the window where it is within `_TAIL_DROP` of its maximum, and interpolated
+    linearly in between (:class:`_PiecewiseExponential`). In the core, where :math:`\psi` is within `_GRID_CORE_DROP`
+    of its maximum, every `stride`-th node is used: about `nodes_per_sd` nodes per standard deviation at the mode (from
+    the curvature of :math:`\psi` on the pilot grid), with at least `_GRID_MIN_K` nodes and at most `max_nodes` nodes
+    per law in all; each tail has at most `_GRID_TAIL_NODES` nodes. `resolved` flags the laws that are wide compared
+    with the table spacing: at least `_GRID_MIN_NODES` nodes where :math:`\psi` is within 2 of its maximum (about 6
+    nodes per standard deviation). The narrower laws (:math:`\nu` of the order of :math:`10^4` to :math:`10^5` or
+    more, where the standard deviation of :math:`\log\xi` is about :math:`\sqrt{2/\nu}`) are refined by
+    :func:`_narrow_laws`.
+    :class:`_NumpyLaw` builds the same grid for one law on the CPU with less overhead.
+
+    :param q: The power, :math:`0<q<2`.
+    :param nu: (B) tilts :math:`\nu` (double, no gradient).
+    :param rho: (B) tilts :math:`\rho` (double, no gradient).
+    :param max_nodes: The most nodes per law.
+    :param nodes_per_sd: The target number of nodes per standard deviation in the core (`inf`: every table node of the
+        window, whatever `max_nodes`).
+    """
+
+    def __init__(
+        self,
+        q: float,
+        nu: Tensor,
+        rho: Tensor,
+        max_nodes: int = _GRID_MAX_NODES_BATCH,
+        nodes_per_sd: float = _GRID_NODES_PER_SD,
+    ):
+        table = _log_density_table(q, nu.device)
+        N, P = _NUM_TABLE, _NUM_PILOT
+        step = N // P
+        device = nu.device
+        coef = torch.stack([0.5 * nu, -0.5 * rho], dim=-1)  # B x 2
+        # the window and the core from the pilot grid (as in _TiltedQuadrature._place_nodes), widened by one step
+        psi = torch.addmm(table.lp[::step], coef, table.s_xi[:, ::step])  # B x P
+        j = psi.argmax(-1)
+        jc = j.clamp(1, P - 2).unsqueeze(-1) + torch.arange(-1, 2, device=device)  # B x 3
+        pm, p0, pp = psi.gather(-1, jc).unbind(-1)
+        sm, s0, sp = table.s[jc * step].unbind(-1)
+        top = torch.maximum(torch.maximum(pm, p0), pp).unsqueeze(-1)
+        ends = []
+        for drop in (_TAIL_DROP, _GRID_CORE_DROP):
+            keep = (psi >= top - drop).to(torch.int8)
+            if drop == _TAIL_DROP:  # mass at an end of the table: see _open_law
+                self.open_left = keep[..., 0] > 0
+                self.open = self.open_left | (keep[..., -1] > 0)
+            first, last = keep.argmax(-1), (P - 1) - keep.flip(-1).argmax(-1)
+            ends += [
+                (first - 1).clamp_min(0) * step,
+                torch.where(last >= P - 2, torch.full_like(last, N - 1), (last + 1) * step),
+            ]
+        lo, hi, c_lo, c_hi = ends
+        # the stride on the core: about nodes_per_sd nodes per standard deviation at the mode, with between
+        # _GRID_MIN_K and max_nodes - 2 _GRID_TAIL_NODES nodes; the tails: _GRID_TAIL_NODES nodes at most
+        n = c_hi - c_lo
+        k_core = max_nodes - 2 * _GRID_TAIL_NODES
+        stride = torch.div(n + (k_core - 2), k_core - 1, rounding_mode="floor").clamp_min(1)
+        curv = 2.0 * ((pp - p0) / (sp - s0) - (p0 - pm) / (s0 - sm)) / (sp - sm)
+        sd = torch.where(curv < 0, (-curv).clamp_min(1e-300).rsqrt(), torch.zeros_like(curv))
+        jt = j * step
+        by_sd = torch.floor(sd / (nodes_per_sd * (table.s[jt + 1] - table.s[jt]))).long()
+        stride = torch.maximum(stride, torch.minimum(by_sd, torch.div(n, _GRID_MIN_K - 1, rounding_mode="floor")))
+        every = math.isinf(nodes_per_sd)
+        if every:
+            stride = torch.ones_like(stride)
+        blocks = []
+        for a, b, st in ((lo, c_lo, None), (c_lo, c_hi, stride), (c_hi, hi, None)):
+            m = b - a
+            if st is None:  # a tail
+                st = (
+                    stride
+                    if every
+                    else torch.div(m + (_GRID_TAIL_NODES - 2), _GRID_TAIL_NODES - 1, rounding_mode="floor")
+                )
+                st = torch.maximum(st, stride)
+            K = int(torch.div(m + st - 1, st, rounding_mode="floor").max()) + 1
+            blocks.append(
+                torch.minimum(a.unsqueeze(-1) + st.unsqueeze(-1) * torch.arange(K, device=device), b.unsqueeze(-1))
+            )
+        ix = torch.cat(blocks, dim=-1)  # nondecreasing: the repeated nodes make empty cells
+        s = table.s[ix]
+        psi = torch.addcmul(table.lp[ix] + coef[:, :1] * s, coef[:, 1:], table.xi[ix])
+        super().__init__(s, psi)
+        self.resolved = ((psi >= self.psi_max - 2.0).sum(-1) >= _GRID_MIN_NODES) | self.open
+
+
+def _tilted_log_density(q: float, nu: float, rho: float, s: Tensor) -> Tensor:
+    r""":math:`\psi(s)=\nu s/2-\rho e^s/2+\log p(s)` (no gradient), also outside the table."""
+    tilt = 0.5 * nu * s
+    if rho != 0.0:
+        tilt = tilt - 0.5 * rho * torch.exp(s)
+    return tilt + _log_density_table(q, s.device)(s)
+
+
+def _tilted_derivatives(q: float, nu: Tensor, rho: Tensor, s: Tensor) -> Tuple[Tensor, Tensor]:
+    r"""
+    :math:`\psi'(s)` and :math:`\psi''(s)` of :func:`_tilted_log_density` (by autodiff of the direct density) for
+    laws with tilts `nu`, `rho` at points `s` (vectors of one size) in the range of the table (far left of it the
+    second derivative of the direct density loses all precision).
+    """
+    with torch.inference_mode(False), torch.enable_grad():
+        v = s.clone().requires_grad_(True)
+        nu_c, rho_c = nu.clone(), rho.clone()
+        psi = 0.5 * nu_c * v - 0.5 * rho_c * torch.exp(v.clamp_max(_S_MAX)) + log_qexponential_mixing_density(v, q)
+        (g,) = torch.autograd.grad(psi.sum(), v, create_graph=True)
+        (h,) = torch.autograd.grad(g.sum(), v)
+    return g.detach(), h.detach()
+
+
+def _left_windows(q: float, nu: Tensor, rho: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    r"""
+    The windows of tilted laws :math:`F_q^{(\nu,\rho)}` (vectors `nu`, `rho`) whose mass reaches beyond the left end
+    of the table of :math:`\log p` (a strong tilt :math:`\rho`, as for the posterior of badly scaled data), where
+    :math:`\log p` is evaluated directly. All laws at once: the mode, where :math:`\psi'` changes sign, is bracketed
+    by doubling steps from the end of the table and found by bisection; the scale of the peak is where :math:`\psi`
+    has dropped by about 1/2 (from a quadratic fit), and the window is extended from the mode by doubling steps until
+    :math:`\psi` has dropped by `_TAIL_DROP`, using :math:`\log p` and its slope beyond the table (no second
+    derivatives: see :func:`_tilted_derivatives`).
+
+    :return: the modes, the scales (standard deviations for a Gaussian peak), and the windows' ends (on the CPU, in
+        double precision)
+    """
+    nu, rho = nu.to(_DTYPE).cpu(), rho.to(_DTYPE).cpu()
+    table = _log_density_table(q, torch.device("cpu"))
+
+    def psi(v: Tensor) -> Tensor:
+        out = 0.5 * nu * v - 0.5 * rho * torch.exp(v.clamp_max(_S_MAX)) + table(v)
+        return torch.where(torch.isnan(out), torch.full_like(out, -math.inf), out)
+
+    def slope(v: Tensor) -> Tensor:
+        return 0.5 * nu - 0.5 * rho * torch.exp(v.clamp_max(_S_MAX)) + table.slope(v)
+
+    # bracket the mode: psi' > 0 at lo, psi' <= 0 at hi
+    end = torch.full_like(nu, float(table.s[0]))
+    left = slope(end) <= 0  # the mode is left of the end of the table
+    lo, hi = torch.where(left, end - 1.0, end), torch.where(left, end, end + 1.0)
+    width = torch.ones_like(nu)
+    for _ in range(60):
+        move_lo, move_hi = left & ~(slope(lo) > 0), ~left & (slope(hi) > 0)
+        if not bool((move_lo | move_hi).any()):
+            break
+        width = torch.where(move_lo | move_hi, 2.0 * width, width)
+        hi, lo = torch.where(move_lo, lo, hi), torch.where(move_hi, hi, lo)
+        lo, hi = torch.where(move_lo, lo - width, lo), torch.where(move_hi, hi + width, hi)
+    else:
+        raise RuntimeError(f"The modes of tilted mixing laws with power {q} were not found.")
+    for _ in range(200):  # bisection
+        mid = 0.5 * (lo + hi)
+        active = (mid > lo) & (mid < hi)
+        if not bool(active.any()):
+            break
+        up = slope(mid) > 0
+        lo, hi = torch.where(active & up, mid, lo), torch.where(active & ~up, mid, hi)
+    mode = 0.5 * (lo + hi)
+    top = psi(mode)
+    # the scale: the first width (doubling from a tiny one) where psi drops by 1/2, refined by a quadratic fit
+    width = 1e-9 * (1.0 + mode.abs())
+    for _ in range(80):
+        drop = top - 0.5 * (psi(mode - width) + psi(mode + width))
+        small = drop < 0.5
+        if not bool(small.any()):
+            break
+        width = torch.where(small, 2.0 * width, width)
+    sd = torch.where(torch.isfinite(drop), width / (2.0 * drop).clamp_min(1e-300).sqrt(), width).clamp_max(width)
+    ends = []
+    for sign in (-1.0, 1.0):
+        width = sd.clone()
+        for _ in range(80):
+            wide = psi(mode + sign * width) >= top - _TAIL_DROP
+            if not bool(wide.any()):
+                break
+            width = torch.where(wide, 2.0 * width, width)
+        else:
+            raise RuntimeError(f"Tilted mixing laws with power {q} spread too far to grid.")
+        ends.append(mode + sign * width)
+    if bool((ends[1] > float(table.s[-1])).any()):
+        raise RuntimeError(f"Tilted mixing laws with power {q} spread too far to grid.")
+    return mode, sd, ends[0], ends[1]
+
+
+def _open_window(q: float, nu: float, rho: float) -> Tuple[bool, float, float, float, float, float]:
+    r"""
+    The window of one tilted law :math:`F_q^{(\nu,\rho)}` whose mass reaches an end of the table of :math:`\log p` (a
+    strong tilt :math:`\rho`, as for the posterior of badly scaled data, or :math:`\rho=0` with :math:`\nu` close to
+    :math:`q+1`):
+
+    * beyond the left end: see :func:`_left_windows`;
+    * beyond the right end, where :math:`\log p` is linear in :math:`s` (and :math:`\rho e^s` is negligible, or the
+      mass would not reach it), the density is exponential: the window ends where :math:`\psi` has dropped by
+      `_TAIL_DROP` along that tail. If :math:`\psi` does not decrease there, the law is improper (`ValueError`).
+
+    :return: whether the mass is beyond the left end (otherwise the right end), the mode, the standard deviation at
+        the mode (from the curvature), the window, and (right end) the slope of the exponential tail
+    """
+    table = _log_density_table(q, torch.device("cpu"))
+    S = table.s
+    full = _tilted_log_density(q, nu, rho, S)
+    full = torch.where(torch.isnan(full), torch.full_like(full, -math.inf), full)
+    j = int(full.argmax())
+    top = float(full[j])
+    if float(full[0]) >= top - _TAIL_DROP:  # mass beyond the left end
+        out = _left_windows(q, torch.tensor([nu], dtype=_DTYPE), torch.tensor([rho], dtype=_DTYPE))
+        mode, sd, lo, hi = (float(t) for t in out)
+        return True, mode, sd, lo, hi, math.nan
+    # open on the right only: the table window and an exponential tail
+    slope = float(table.dlp[-1]) + 0.5 * nu - 0.5 * rho * math.exp(float(S[-1]))
+    if not slope < 0:
+        raise ValueError(
+            f"The tilted mixing law with power {q}, nu={nu}, rho={rho} is improper (its density does not decay in "
+            "log(xi))."
+        )
+    keep = (full >= top - _TAIL_DROP).nonzero().squeeze(-1)
+    one = lambda x: torch.tensor([x], dtype=_DTYPE)  # noqa: E731
+    h = float(_tilted_derivatives(q, one(nu), one(rho), S[j : j + 1])[1])
+    sd = (-h) ** -0.5 if h < 0 else 1.0
+    return False, float(S[j]), sd, float(S[max(int(keep[0]) - 1, 0)]), float(S[-1]) + _TAIL_DROP / -slope, slope
+
+
+def _left_laws(q: float, nu: Tensor, rho: Tensor, device) -> Tuple[Tensor, Tensor]:
+    r"""
+    Nodes (`_GRID_MAX_NODES` equally spaced on the windows of :func:`_left_windows`) and log densities of tilted laws
+    whose mass is beyond the left end of the table, for :class:`_PiecewiseExponential` (`B x _GRID_MAX_NODES`).
+    """
+    _, _, lo, hi = _left_windows(q, nu, rho)
+    u = torch.linspace(0.0, 1.0, _GRID_MAX_NODES, dtype=_DTYPE)
+    s = lo.unsqueeze(-1) + (hi - lo).unsqueeze(-1) * u
+    nu, rho = nu.to(_DTYPE).cpu().unsqueeze(-1), rho.to(_DTYPE).cpu().unsqueeze(-1)
+    psi = 0.5 * nu * s - 0.5 * rho * torch.exp(s) + _log_density_table(q, torch.device("cpu"))(s)
+    return s.to(device), psi.to(device)
+
+
+def _open_law(q: float, nu: float, rho: float, device) -> Tuple[Tensor, Tensor]:
+    r"""
+    Nodes and log density of one tilted law :math:`F_q^{(\nu,\rho)}` whose mass reaches an end of the table of
+    :math:`\log p` (see :func:`_open_window`), for :class:`_PiecewiseExponential`: `_GRID_MAX_NODES` equally spaced
+    nodes on the window beyond the left end (:func:`_left_laws`); beyond the right end, the table nodes of the window
+    and one more node at its end, where the exponential tail has dropped by `_TAIL_DROP`.
+    """
+    left, _, _, lo, hi, _ = _open_window(q, nu, rho)
+    if left:
+        s, p = _left_laws(q, torch.tensor([nu], dtype=_DTYPE), torch.tensor([rho], dtype=_DTYPE), device)
+        return s[0], p[0]
+    table = _log_density_table(q, torch.device("cpu"))
+    s = torch.cat([table.s[table.s >= lo], torch.tensor([hi], dtype=_DTYPE)])
+    p = _tilted_log_density(q, nu, rho, s[:-1])
+    p = torch.cat([p, p[-1:] - _TAIL_DROP])
+    return s.to(device), p.to(device)
+
+
+def _posterior_nodes(
+    log_density: Callable[[Tensor], Tensor],
+    q: float,
+    num_nodes: int,
+    drop: float,
+    dtype: torch.dtype = _DTYPE,
+    device=None,
+    chunk: int = 2048,
+) -> Tuple[Tensor, Tensor]:
+    r"""
+    Equally spaced nodes in :math:`s=\log\xi` on the window where `log_density` (:math:`\log p(s)` of the power `q`
+    plus a log-likelihood, vectorized in :math:`s`) is within `drop` of its maximum, and its values there. The window
+    is found on the table nodes of :math:`\log p` and, where the likelihood puts the mass beyond the left end of the
+    table (badly scaled data), extended by doubling steps; it is narrowed until at least `_GRID_MIN_NODES` nodes are
+    within 2 of the maximum.
+    """
+    table = _log_density_table(q, device)
+
+    def f(v: Tensor) -> Tensor:
+        out = log_density(v.to(dtype))
+        return torch.where(torch.isnan(out), torch.full_like(out, -math.inf), out)
+
+    s = table.s.to(dtype)
+    vals = torch.cat([f(s[i : i + chunk]) for i in range(0, s.numel(), chunk)])
+    top = float(vals.max())
+    if not math.isfinite(top):
+        raise ValueError("The log density of the mixing variable is not finite anywhere on its grid.")
+    keep = (vals >= top - drop).nonzero().squeeze(-1)
+    lo, hi = float(s[max(int(keep[0]) - 1, 0)]), float(s[min(int(keep[-1]) + 1, s.numel() - 1)])
+    if int(keep[0]) == 0:  # mass beyond the left end of the table
+        a, width = float(s[0]), 1.0
+        for _ in range(60):
+            seg = torch.linspace(a - width, a, 65, dtype=_DTYPE, device=device)
+            v = f(seg)
+            top = max(top, float(v.max()))
+            a -= width
+            if float(v[0]) < top - drop and float(v[0]) <= float(v[1]):
+                break
+            width *= 2.0
+        else:
+            raise RuntimeError("The posterior of the mixing variable spreads too far to grid.")
+        lo = a
+    for _ in range(12):
+        nodes = torch.linspace(lo, hi, num_nodes, dtype=dtype, device=device)
+        vals = f(nodes)
+        top_n = vals.max()
+        if int((vals >= top_n - 2.0).sum()) >= _GRID_MIN_NODES:
+            break
+        keep = (vals >= top_n - drop).nonzero().squeeze(-1)
+        lo, hi = float(nodes[max(int(keep[0]) - 1, 0)]), float(nodes[min(int(keep[-1]) + 1, num_nodes - 1)])
+    return nodes, vals
+
+
+def _narrow_laws(q: float, grid: _TableGrid, nu: Tensor, rho: Tensor) -> _PiecewiseExponential:
+    """
+    The laws of `grid` that it does not resolve (`nu`, `rho`: their tilts): `_NARROW_NODES` equally spaced nodes on
+    the window where the log density is within `_TAIL_DROP` of its maximum (from the grid nodes, widened by one cell on
+    each side), with :math:`\\log p` interpolated from the table between its nodes.
+    """
+    bad = ~grid.resolved
+    s, psi = grid.s[bad], grid.psi[bad]
+    K = s.shape[-1]
+    keep = (psi >= grid.psi_max[bad] - _TAIL_DROP).to(torch.int8)
+    first = (keep.argmax(-1, keepdim=True) - 1).clamp_min(0)
+    last = ((K - 1) - keep.flip(-1).argmax(-1, keepdim=True) + 1).clamp_max(K - 1)
+    lo, hi = s.gather(-1, first), s.gather(-1, last)
+    nodes = lo + (hi - lo) * torch.linspace(0.0, 1.0, _NARROW_NODES, dtype=_DTYPE, device=s.device)
+    psi = 0.5 * nu.unsqueeze(-1) * nodes - 0.5 * rho.unsqueeze(-1) * torch.exp(nodes)
+    return _PiecewiseExponential(nodes, psi + _log_density_table(q, s.device)(nodes))
+
+
+class _NumpyLaw:
+    r"""
+    One tilted law :math:`F_q^{(\nu,\rho)}` on the table nodes, in NumPy on the CPU: the grid of :class:`_TableGrid`
+    (with `max_nodes` nodes at most) and, for a narrow law, the refined window of :func:`_narrow_laws`, with a
+    fraction of the overhead per call of small tensor operations (a new tilt and one draw take about 0.1 ms).
+
+    :param q: The power, :math:`0<q<2`.
+    :param nu: The tilt :math:`\nu`.
+    :param rho: The tilt :math:`\rho\ge0`.
+    :param max_nodes: The most nodes.
+    :param nodes_per_sd: The target number of nodes per standard deviation in the core (`inf`: every table node of the
+        window, whatever `max_nodes`).
+    """
+
+    def __init__(
+        self,
+        q: float,
+        nu: float,
+        rho: float,
+        max_nodes: int = _GRID_MAX_NODES,
+        nodes_per_sd: float = _GRID_NODES_PER_SD,
+    ):
+        tab = _log_density_table(q, torch.device("cpu")).numpy()
+        S, LP, XI = tab["s"], tab["lp"], tab["xi"]
+        N, P = _NUM_TABLE, _NUM_PILOT
+        step = N // P
+        hn, hr = 0.5 * nu, 0.5 * rho
+        with np.errstate(over="ignore"):
+            psi = LP[::step] + hn * S[::step] - hr * XI[::step]
+        j = int(psi.argmax())
+        jc = min(max(j, 1), P - 2)
+        pm, p0, pp = psi[jc - 1], psi[jc], psi[jc + 1]
+        top = max(pm, p0, pp)
+        if psi[0] >= top - _TAIL_DROP or psi[-1] >= top - _TAIL_DROP:  # mass at an end of the table
+            with torch.inference_mode(False), torch.no_grad():
+                s, psi = _open_law(q, nu, rho, torch.device("cpu"))
+            self._build(s.numpy(), psi.numpy())
+            return
+        ends = []
+        for drop in (_TAIL_DROP, _GRID_CORE_DROP):
+            keep = np.flatnonzero(psi >= top - drop)
+            ends += [max(int(keep[0]) - 1, 0) * step, N - 1 if keep[-1] >= P - 2 else (int(keep[-1]) + 1) * step]
+        lo, hi, c_lo, c_hi = ends
+        n = c_hi - c_lo
+        k_core = max_nodes - 2 * _GRID_TAIL_NODES
+        stride = max(1, -(-n // (k_core - 1)))
+        sm, s0, sp = S[(jc - 1) * step], S[jc * step], S[(jc + 1) * step]
+        curv = 2.0 * ((pp - p0) / (sp - s0) - (p0 - pm) / (s0 - sm)) / (sp - sm)
+        if curv < 0:
+            by_sd = math.floor((-curv) ** -0.5 / (nodes_per_sd * (S[j * step + 1] - S[j * step])))
+            stride = max(stride, min(by_sd, n // (_GRID_MIN_K - 1)))
+        if math.isinf(nodes_per_sd):
+            stride = st_lo = st_hi = 1
+        else:
+            st_lo = max(-(-(c_lo - lo) // (_GRID_TAIL_NODES - 1)), stride)
+            st_hi = max(-(-(hi - c_hi) // (_GRID_TAIL_NODES - 1)), stride)
+        window = np.concatenate(
+            [np.arange(lo, c_lo, st_lo), np.arange(c_lo, c_hi, stride), np.arange(c_hi, hi, st_hi), [hi]]
+        )
+        s = S[window]
+        psi = LP[window] + hn * s - hr * XI[window]
+        self._build(s, psi)
+        if np.count_nonzero(psi >= self.psi_max - 2.0) < _GRID_MIN_NODES:  # a narrow law: refine its window
+            keep = np.flatnonzero(psi >= self.psi_max - _TAIL_DROP)
+            a, b = s[max(int(keep[0]) - 1, 0)], s[min(int(keep[-1]) + 1, s.shape[0] - 1)]
+            s = np.linspace(a, b, _NARROW_NODES)
+            self._build(s, hn * s - hr * np.exp(s) + tab["interpolate"](s))
+
+    def _build(self, s: np.ndarray, psi: np.ndarray) -> None:
+        self.psi_max = psi.max()
+        dens = np.exp(psi - self.psi_max)
+        d = psi[1:] - psi[:-1]
+        if not np.isfinite(d).all():  # cells with a log density of -inf at an end have no mass
+            d = np.nan_to_num(d, nan=1.0, posinf=np.inf, neginf=-np.inf)
+        small = np.abs(d) < 1e-6
+        width = s[1:] - s[:-1]
+        mass = width * np.where(small, 0.5 * (dens[1:] + dens[:-1]), (dens[1:] - dens[:-1]) / np.where(small, 1.0, d))
+        self.cum = np.cumsum(mass)
+        self.s, self.width, self.mass, self.d = s, width, mass, d
+
+    def icdf(self, u: np.ndarray) -> np.ndarray:
+        """:math:`s=\\log\\xi` at the probabilities `u` (as :meth:`_PiecewiseExponential.icdf`)."""
+        if u.size == 1:
+            return np.array([self._icdf_float(float(u[0]))])
+        ut = u * self.cum[-1]
+        c = np.minimum(np.searchsorted(self.cum, ut), self.cum.shape[0] - 1)
+        mass = np.maximum(self.mass[c], 1e-300)
+        f = np.clip((ut - self.cum[c] + mass) / mass, 0.0, 1.0)
+        d = self.d[c]
+        up = d > 0
+        e = -np.abs(d)
+        small = e > -1e-8
+        e = np.where(small, -1.0, e)
+        f = np.where(up, 1.0 - f, f)
+        x = np.clip(np.where(small, f, np.log1p(f * np.expm1(e)) / e), 0.0, 1.0)
+        return self.s[c] + np.where(up, 1.0 - x, x) * self.width[c]
+
+    def _icdf_float(self, u: float) -> float:
+        """:meth:`icdf` at one probability, with Python floats."""
+        ut = u * float(self.cum[-1])
+        c = min(int(np.searchsorted(self.cum, ut)), self.cum.shape[0] - 1)
+        mass = max(float(self.mass[c]), 1e-300)
+        f = min(max((ut - float(self.cum[c]) + mass) / mass, 0.0), 1.0)
+        d = float(self.d[c])
+        e = -abs(d)
+        if d > 0:
+            f = 1.0 - f
+        y = f * math.expm1(e)
+        x = f if e > -1e-8 else 1.0 if y <= -1.0 else min(max(math.log1p(y) / e, 0.0), 1.0)
+        return float(self.s[c]) + (1.0 - x if d > 0 else x) * float(self.width[c])
+
+
+def _untilted_grid(q: float, device, use_numpy: bool) -> Union[_TableGrid, _NumpyLaw]:
+    """
+    The grid of the untilted law :math:`F_q` on every table node of its window (the most accurate), built once per
+    power and device: a :class:`_NumpyLaw` (CPU) or a :class:`_TableGrid` of one law.
+    """
+    key = ("numpy" if use_numpy else "grid", round(q, 15), str(device))
+    grid = _UNTILTED_CACHE.get(key)
+    if grid is None:
+        if len(_UNTILTED_CACHE) > 32:
+            _UNTILTED_CACHE.clear()
+        if use_numpy:
+            grid = _NumpyLaw(q, 0.0, 0.0, max_nodes=_NUM_TABLE, nodes_per_sd=math.inf)
+        else:
+            with torch.inference_mode(False), torch.no_grad():
+                zero = torch.zeros(1, dtype=_DTYPE, device=device)
+                grid = _TableGrid(q, zero, zero, max_nodes=_NUM_TABLE, nodes_per_sd=math.inf)
+        _UNTILTED_CACHE[key] = grid
+    return grid
+
+
+_WHITE_NOISE_RANGE = 8.5  # the table of the white-noise map covers |w| <= this
+_WHITE_NOISE_NODES = 2**17 + 1
+
+
+class _WhiteNoiseMap:
+    r"""
+    The white-noise map :math:`w\mapsto s=\log F_q^{-1}(\Phi(w))` of the untilted law on a uniform grid of
+    `_WHITE_NOISE_NODES` nodes in :math:`|w|\le8.5` (spacing :math:`1.3\times10^{-4}`), built once per power and
+    device from the grid inverse CDF and interpolated linearly (errors in :math:`s` of the order of :math:`10^{-8}`),
+    for white-noise samplers: one table lookup per draw. Below the grid, the inverse CDF is evaluated directly; above
+    it (:math:`\Phi(w)` rounds to 1 above :math:`w\approx8.2` anyway), the last node is used.
+    """
+
+    def __init__(self, q: float, device):
+        self.law = _untilted_grid(q, torch.device("cpu"), True)
+        w = torch.linspace(-_WHITE_NOISE_RANGE, _WHITE_NOISE_RANGE, _WHITE_NOISE_NODES, dtype=_DTYPE)
+        self.w = w.numpy()
+        self.s = self.law.icdf(torch.special.ndtr(w).numpy())
+        self.h = 2.0 * _WHITE_NOISE_RANGE / (_WHITE_NOISE_NODES - 1)
+        self.s_t = torch.from_numpy(self.s).to(device)
+
+    def _below(self, w: np.ndarray) -> np.ndarray:
+        return self.law.icdf(torch.special.ndtr(torch.from_numpy(np.ascontiguousarray(w))).numpy())
+
+    def numpy(self, w: np.ndarray) -> np.ndarray:
+        """:math:`s` at `w` (a NumPy array)."""
+        s = np.interp(w, self.w, self.s)
+        low = w < -_WHITE_NOISE_RANGE
+        if low.any():
+            s[low] = self._below(w[low])
+        return s
+
+    def __call__(self, w: Tensor) -> Tensor:
+        """:math:`s` at `w` (a tensor, on the device of the table; double precision)."""
+        x = ((w.to(_DTYPE) + _WHITE_NOISE_RANGE) / self.h).clamp(0.0, _WHITE_NOISE_NODES - 1.0)
+        j = x.floor().long().clamp_max(_WHITE_NOISE_NODES - 2)
+        s = torch.lerp(self.s_t[j], self.s_t[j + 1], x - j)
+        low = w < -_WHITE_NOISE_RANGE
+        if bool(low.any()):
+            below = torch.from_numpy(self._below(w[low].detach().cpu().to(_DTYPE).numpy())).to(s.device)
+            s = s.index_put((low,), below)
+        return s
+
+
+def _white_noise_map(q: float, device) -> _WhiteNoiseMap:
+    """The white-noise map of the untilted law (:class:`_WhiteNoiseMap`), cached per power and device."""
+    key = ("white noise", round(q, 15), str(device))
+    table = _UNTILTED_CACHE.get(key)
+    if table is None:
+        if len(_UNTILTED_CACHE) > 32:
+            _UNTILTED_CACHE.clear()
+        table = _UNTILTED_CACHE[key] = _WhiteNoiseMap(q, device)
+    return table
+
+
+def _grid_log_icdf(
+    q: float,
+    nu: Union[Tensor, float],
+    rho: Union[Tensor, float],
+    value: Tensor,
+    batch_shape: torch.Size,
+    tilted: bool = True,
+) -> Tensor:
+    r"""
+    :math:`\log\xi` at the probabilities `value` (`sample_shape x batch_shape`, or broadcastable to it) for the laws
+    :math:`F_q^{(\nu,\rho)}` (tilts of shape `batch_shape`, or numbers), on the table grids (:class:`_NumpyLaw` for
+    one law on the CPU, :class:`_TableGrid` otherwise). No gradient with respect to :math:`q,\nu,\rho`;
+    differentiable in `value` (by the tensor version).
+    """
+    device = value.device
+    u = value.to(_DTYPE)
+    full = torch.broadcast_shapes(u.shape, batch_shape)
+    use_numpy = device.type == "cpu" and not (u.requires_grad and torch.is_grad_enabled())
+    if not tilted or batch_shape.numel() == 1:
+        if use_numpy:
+            law = _untilted_grid(q, device, True) if not tilted else _NumpyLaw(q, float(nu), float(rho))
+            return torch.from_numpy(law.icdf(u.detach().expand(full).reshape(-1).numpy())).reshape(full)
+        if not tilted:
+            return _untilted_grid(q, device, False).icdf(u.expand(full).reshape(1, -1)).reshape(full)
+    with torch.no_grad():
+        nu_f = torch.as_tensor(nu, dtype=_DTYPE, device=device).detach().expand(batch_shape).reshape(-1)
+        rho_f = torch.as_tensor(rho, dtype=_DTYPE, device=device).detach().expand(batch_shape).reshape(-1)
+        grid = _TableGrid(q, nu_f, rho_f)
+    values, sample_shape = _batch_last(u, batch_shape)  # batch_shape x S
+    flat = values.reshape(nu_f.numel(), -1)
+    s = grid.icdf(flat)
+    if not bool(grid.resolved.all()):
+        bad = (~grid.resolved).nonzero().squeeze(-1)
+        with torch.no_grad():
+            narrow = _narrow_laws(q, grid, nu_f[bad], rho_f[bad])
+        s = s.index_put((bad,), narrow.icdf(flat[bad]))
+    if bool(grid.open_left.any()):  # all at once
+        b = grid.open_left.nonzero().squeeze(-1)
+        with torch.no_grad():
+            nodes, psi = _left_laws(q, nu_f[b], rho_f[b], device)
+        s = s.index_put((b,), _PiecewiseExponential(nodes, psi).icdf(flat[b]))
+    if bool((grid.open & ~grid.open_left).any()):
+        for b in (grid.open & ~grid.open_left).nonzero().squeeze(-1).tolist():
+            with torch.no_grad():
+                nodes, psi = _open_law(q, float(nu_f[b]), float(rho_f[b]), device)
+            row = _PiecewiseExponential(nodes.unsqueeze(0), psi.unsqueeze(0)).icdf(flat[b : b + 1])
+            s = s.index_put((torch.tensor([b], device=device),), row)
+    return _batch_first(s.reshape(values.shape), sample_shape)
+
+
+# exact draws for q = 1: generalized inverse Gaussian laws
+_GIG_CANDIDATES = 4  # candidates drawn at once for each variate (the acceptance rate is above 1/3)
+
+
+def _gig_hat(lam, omega, lib):
+    r"""
+    The hat of the rejection sampler of Devroye (2014, Statistics and Computing 24, 239-246) for
+    :math:`Y\sim\mathrm{GIG}(\lambda,\omega)`, with density proportional to :math:`y^{\lambda-1}e^{-\omega(y+1/y)/2}`,
+    :math:`\lambda\ge0`, :math:`\omega>0`: the log-concave law of :math:`X=\log Y-\operatorname{asinh}(\lambda/\omega)`
+    has the log density :math:`\psi(x)=-\alpha(\cosh x-1)-\lambda(e^x-x-1)`, :math:`\alpha=\sqrt{\omega^2+\lambda^2}
+    -\lambda`, up to a constant; the hat is 1 on :math:`(-s',t')` and has exponential tails tangent to :math:`\psi` at
+    :math:`t` and :math:`-s`, which gives a rejection rate bounded uniformly in :math:`(\lambda,\omega)`. `lib` is
+    :mod:`math` (floats) or :mod:`torch` (tensors).
+
+    :return: :math:`\alpha,t,s,\eta=-\psi(t),\zeta=-\psi'(t),\theta=-\psi(-s),\xi=\psi'(-s),p=1/\xi,r=1/\zeta,t',s'`
+    """
+    alpha = omega * omega / (lib.sqrt(omega * omega + lam * lam) + lam)  # sqrt(omega^2 + lam^2) - lam, stably
+
+    def psi(x):
+        return -alpha * (lib.cosh(x) - 1.0) - lam * (lib.expm1(x) - x)
+
+    def dpsi(x):
+        return -alpha * lib.sinh(x) - lam * lib.expm1(x)
+
+    if lib is math:
+        right, left = -psi(1.0), -psi(-1.0)
+        t = (
+            math.sqrt(2.0 / (alpha + lam))
+            if right > 2.0
+            else math.log(4.0 / (alpha + 2.0 * lam)) if right < 0.5 else 1.0
+        )
+        if left > 2.0:
+            s = math.sqrt(4.0 / (alpha * math.cosh(1.0) + lam))
+        elif left < 0.5:
+            s_small = math.log1p(alpha + math.sqrt(1.0 + 2.0 * alpha)) - math.log(alpha)
+            s = min(1.0 / lam, s_small) if lam > 0 else s_small
+        else:
+            s = 1.0
+    else:
+        one = torch.ones_like(lam)
+        right, left = -psi(one), -psi(-one)
+        t = torch.where(
+            right > 2.0,
+            torch.sqrt(2.0 / (alpha + lam)),
+            torch.where(right < 0.5, torch.log(4.0 / (alpha + 2.0 * lam)), one),
+        )
+        s_small = torch.log1p(alpha + torch.sqrt(1.0 + 2.0 * alpha)) - torch.log(alpha)  # log(1+1/a+sqrt(1/a^2+2/a))
+        s = torch.where(
+            left > 2.0,
+            torch.sqrt(4.0 / (alpha * math.cosh(1.0) + lam)),
+            torch.where(left < 0.5, torch.minimum(1.0 / lam, s_small), one),
+        )
+    eta, zeta, theta, xi = -psi(t), -dpsi(t), -psi(-s), dpsi(-s)
+    p, r = 1.0 / xi, 1.0 / zeta
+    return alpha, t, s, eta, zeta, theta, xi, p, r, t - r * eta, s - p * theta
+
+
+def _log_gig(lam: Tensor, omega: Tensor, generator: Optional[torch.Generator] = None) -> Tensor:
+    r""":math:`\log Y`, :math:`Y\sim\mathrm{GIG}(\lambda,\omega)` (flat tensors of one size; see :func:`_gig_hat`)."""
+    alpha, t, s, eta, zeta, theta, xi, p, r, t_end, s_end = _gig_hat(lam, omega, torch)
+    q = t_end + s_end
+    params = torch.stack([alpha, lam, t, s, eta, zeta, theta, xi, p, r, t_end, s_end, q, p + q + r], dim=-1)
+    out = torch.empty_like(lam)
+    pending = torch.arange(lam.numel(), device=lam.device)
+    while pending.numel() > 0:
+        al, la, t, s, eta, zeta, theta, xi, p, r, t_end, s_end, q, total = params[pending].unsqueeze(-2).unbind(-1)
+        U, V, W = torch.rand(
+            3, pending.numel(), _GIG_CANDIDATES, dtype=lam.dtype, device=lam.device, generator=generator
+        )
+        U = U * total
+        log_V = torch.log(V)
+        X = torch.where(U < q, -s_end + q * V, torch.where(U < q + r, t_end - r * log_V, -s_end + p * log_V))
+        log_hat = torch.where(
+            X > t_end, -eta - zeta * (X - t), torch.where(X < -s_end, -theta + xi * (X + s), torch.zeros_like(X))
+        )
+        psi = -al * (torch.cosh(X) - 1.0) - la * (torch.expm1(X) - X)
+        accept = (torch.log(W) + log_hat <= psi) & torch.isfinite(X)
+        done = accept.any(-1)
+        first = accept.to(torch.int8).argmax(-1)
+        out[pending[done]] = X[done, first[done]]
+        pending = pending[~done]
+    return out + torch.asinh(lam / omega)
+
+
+def _log_gig_float(lam: float, omega: float, size: int, generator: Optional[torch.Generator] = None) -> List[float]:
+    """:func:`_log_gig` for `size` draws of one law with Python floats (less overhead for a few draws)."""
+    alpha, t, s, eta, zeta, theta, xi, p, r, t_end, s_end = _gig_hat(lam, omega, math)
+    q = t_end + s_end
+    total = p + q + r
+    shift = math.asinh(lam / omega)
+    out: List[float] = []
+    while len(out) < size:
+        device = generator.device if generator is not None else None
+        for U, V, W in torch.rand(size - len(out) + 2, 3, dtype=_DTYPE, device=device, generator=generator).tolist():
+            if V <= 0.0 or W <= 0.0:
+                continue
+            U *= total
+            X = -s_end + q * V if U < q else t_end - r * math.log(V) if U < q + r else -s_end + p * math.log(V)
+            if abs(X) > 700.0:
+                continue
+            log_hat = -eta - zeta * (X - t) if X > t_end else -theta + xi * (X + s) if X < -s_end else 0.0
+            if math.log(W) + log_hat <= -alpha * (math.cosh(X) - 1.0) - lam * (math.expm1(X) - X):
+                out.append(X + shift)
+                if len(out) == size:
+                    break
+    return out
+
+
+def _log_xi_q1(
+    nu: Union[Tensor, Number],
+    rho: Union[Tensor, Number],
+    shape: torch.Size,
+    batch_shape: torch.Size,
+    generator: Optional[torch.Generator],
+    device,
+) -> Tensor:
+    r"""
+    Exact draws of :math:`\log\xi` for :math:`\xi\sim F_1^{(\nu,\rho)}` (tilts of shape `batch_shape`, draws of
+    shape `shape`). Under :math:`F_1`, :math:`1/\xi` is exponential with mean 8, so
+    :math:`\xi\sim\mathrm{GIG}(\nu/2-1,\rho,1/4)` (density proportional to
+    :math:`\xi^{\nu/2-2}e^{-(\rho\xi+1/(4\xi))/2}`):
+    :math:`\xi=Y/(2\sqrt\rho)` with :math:`Y\sim\mathrm{GIG}(\nu/2-1,\sqrt\rho/2)`, drawn as
+    :math:`1/\mathrm{GIG}(1-\nu/2,\sqrt\rho/2)` for :math:`\nu<2`. For :math:`\rho=0`,
+    :math:`1/\xi=8G` with :math:`G\sim\Gamma(1-\nu/2)` (a proper law for :math:`\nu<2`).
+    """
+    if batch_shape.numel() == 1 and shape.numel() <= 8 and torch.device(device).type == "cpu":
+        nu_v, rho_v = float(nu), float(rho)
+        if rho_v > 0:  # a few draws of one law, with Python floats
+            lam = 0.5 * nu_v - 1.0
+            try:
+                log_y = _log_gig_float(abs(lam), 0.5 * math.sqrt(rho_v), shape.numel(), generator)
+            except (OverflowError, ValueError, ZeroDivisionError):
+                pass
+            else:
+                shift, sign = -math.log(2.0) - 0.5 * math.log(rho_v), 1.0 if lam >= 0 else -1.0
+                return torch.tensor([sign * v + shift for v in log_y], dtype=_DTYPE).reshape(shape)
+    nu = torch.as_tensor(nu, dtype=_DTYPE, device=device).expand(shape).reshape(-1)
+    rho = torch.as_tensor(rho, dtype=_DTYPE, device=device).expand(shape).reshape(-1)
+    lam = 0.5 * nu - 1.0
+    pos = rho > 0
+    out = torch.empty_like(nu)
+    if bool(pos.any()):
+        la, rh = lam[pos], rho[pos]
+        log_y = _log_gig(la.abs(), 0.5 * torch.sqrt(rh), generator)
+        out[pos] = torch.where(la >= 0, log_y, -log_y) - math.log(2.0) - 0.5 * torch.log(rh)
+    if not bool(pos.all()):
+        shape_g = -lam[~pos]
+        small = shape_g < 1.0
+        if bool(small.any()):  # log G = log G' + log(U) / a with G' ~ Gamma(a + 1): no underflow of G for small a
+            g = torch._standard_gamma(shape_g + small.to(_DTYPE), generator=generator)
+            u = torch.rand(shape_g.shape, dtype=_DTYPE, device=shape_g.device, generator=generator)
+            log_g = torch.log(g) + torch.where(small, torch.log(u) / shape_g, torch.zeros_like(u))
+        else:
+            log_g = torch.log(torch._standard_gamma(shape_g, generator=generator))
+        out[~pos] = -math.log(8.0) - log_g
+    return out.reshape(shape)
+
+
+def _draw_log_xi(q: float, nu: float, rho: float, generator: Optional[torch.Generator] = None) -> float:
+    r"""
+    One draw of :math:`\log\xi`, :math:`\xi\sim F_q^{(\nu,\rho)}`, :math:`0<q<2`, as a float (for Gibbs samplers): exact
+    for :math:`q=1` (generalized inverse Gaussian), on the table grid otherwise (:class:`_NumpyLaw`). The uniform
+    variates come from `generator` (on its device).
+    """
+    device = generator.device if generator is not None else None
+    if q == 1.0 and rho > 0:
+        lam = 0.5 * nu - 1.0
+        try:
+            (log_y,) = _log_gig_float(abs(lam), 0.5 * math.sqrt(rho), 1, generator)
+        except (OverflowError, ValueError, ZeroDivisionError):
+            pass
+        else:
+            return (log_y if lam >= 0 else -log_y) - math.log(2.0) - 0.5 * math.log(rho)
+    u = float(torch.rand((), dtype=_DTYPE, device=device, generator=generator))
+    return _NumpyLaw(q, nu, rho)._icdf_float(u)
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -680,31 +1683,104 @@ def _log_inv_xi_kanter(q: float, size: int, device, generator=None) -> Tensor:
 _FAST_PRODUCT = {(1, 2), (1, 3), (1, 4)}
 
 
+def _tilt_shape(nu: Union[Tensor, Number], rho: Union[Tensor, Number]) -> torch.Size:
+    return torch.broadcast_shapes(*[x.shape for x in (nu, rho) if isinstance(x, Tensor)])
+
+
+def _nonzero(x: Union[Tensor, Number]) -> bool:
+    return bool((x.detach() != 0).any()) if isinstance(x, Tensor) else x != 0
+
+
+def _check_tilts(q: float, nu: Union[Tensor, Number], rho: Union[Tensor, Number]) -> None:
+    r"""
+    Tilts of a proper law :math:`F_q^{(\nu,\rho)}`, :math:`0<q<2`: finite, :math:`\rho\ge0`, and :math:`\nu<q+1` where
+    :math:`\rho=0` (elementwise).
+    """
+    nu_t = torch.as_tensor(nu, dtype=_DTYPE).detach()
+    rho_t = torch.as_tensor(rho, dtype=_DTYPE, device=nu_t.device).detach()
+    nu_t, rho_t = torch.broadcast_tensors(nu_t, rho_t)
+    if not bool((torch.isfinite(nu_t) & torch.isfinite(rho_t)).all()):
+        raise ValueError("The tilts nu and rho of a mixing law must be finite.")
+    if bool((rho_t < 0).any()):
+        bad = rho_t[rho_t < 0].flatten()[:3].tolist()
+        raise ValueError(f"The tilt rho of a mixing law must be nonnegative (got {bad}).")
+    improper = (rho_t == 0) & (nu_t >= q + 1.0)
+    if bool(improper.any()):
+        raise ValueError(
+            "The tilted mixing law F_q^(nu, rho) with rho = 0 is improper for nu >= q + 1 "
+            f"(power={q:.4g}, nu={nu_t[improper].flatten()[:3].tolist()}): M_nu(0) = E[xi^(nu/2)] diverges."
+        )
+
+
 def sample_qexponential_mixing(
     power: Union[Tensor, Number],
     sample_shape: torch.Size = torch.Size(),
     method: str = "auto",
     generator: Optional[torch.Generator] = None,
     device=None,
+    nu: Union[Tensor, Number] = 0.0,
+    rho: Union[Tensor, Number] = 0.0,
 ) -> Tensor:
     r"""
-    Exact draws of :math:`\xi\sim F_q` (the untilted mixing law) in double precision.
+    Draws of :math:`\xi\sim F_q^{(\nu,\rho)}` in double precision, without gradients: by default of the untilted
+    law :math:`F_q`, exactly. The draws have the shape `sample_shape x batch_shape`, with `batch_shape` the broadcast
+    shape of `nu` and `rho`.
 
     :param power: The power :math:`q\in(0,2]`.
-    :param sample_shape: Shape of the draws.
-    :param method: `'kanter'` (rejection, any :math:`q`), `'product'` (gamma/beta product without rejection, for a
-        rational :math:`q/2=m/n` with :math:`n\le 64`; see the module docstring) or `'auto'` (default): the product
-        where it is faster (:math:`q=1,2/3,1/2`), the Kanter sampler otherwise.
+    :param sample_shape: Shape of the draws (for each tilt).
+    :param method: For the untilted law: `'kanter'` (rejection, any :math:`q`), `'product'` (gamma/beta product
+        without rejection, for a rational :math:`q/2=m/n` with :math:`n\le 64`; see the module docstring) or
+        `'auto'` (default): the product where it is faster (:math:`q=1,2/3,1/2`), the Kanter sampler otherwise.
+        For tilted laws: `'auto'` (default): `'exact'` for :math:`q=1`, `'grid'` otherwise; `'exact'`: exact draws,
+        for :math:`q=1` only, where :math:`\xi` is generalized inverse Gaussian (drawn by the rejection sampler of
+        Devroye, 2014); `'grid'`: :func:`qexponential_mixing_icdf` at uniform variates. `'exact'` and `'grid'` apply
+        to the untilted law too.
     :param generator: Optional random number generator.
-    :param device: Device of the draws (default: that of `power` if it is a tensor, else the CPU).
+    :param device: Device of the draws (default: that of `nu`, `rho` or `power`, if a tensor, else the CPU).
+    :param nu: The tilt :math:`\nu` (Default: 0).
+    :param rho: The tilt :math:`\rho\ge0` (Default: 0).
     """
     q_t = _as_power(power)
     _check_power(q_t)
-    device = device if device is not None else q_t.device
-    shape = torch.Size(sample_shape)
+    if device is None:
+        device = next((x.device for x in (nu, rho) if isinstance(x, Tensor)), q_t.device)
+    batch_shape = _tilt_shape(nu, rho)
     if _is_two(q_t):
-        return torch.ones(shape, dtype=_DTYPE, device=device)
-    q = float(q_t.detach())
+        return torch.ones(torch.Size(sample_shape) + batch_shape, dtype=_DTYPE, device=device)
+    _check_tilts(float(q_t), nu, rho)
+    tilted = _nonzero(nu) or _nonzero(rho)
+    return _sample_mixing(float(q_t), nu, rho, sample_shape, batch_shape, tilted, method, generator, device)
+
+
+def _sample_mixing(
+    q: float,
+    nu: Union[Tensor, Number],
+    rho: Union[Tensor, Number],
+    sample_shape: torch.Size,
+    batch_shape: torch.Size,
+    tilted: bool,
+    method: str,
+    generator: Optional[torch.Generator],
+    device,
+) -> Tensor:
+    """:func:`sample_qexponential_mixing` for 0 < q < 2, with the shape and the tilt already known."""
+    if method not in ("auto", "kanter", "product", "exact", "grid"):
+        raise ValueError(f"Unknown sampler {method!r}: use 'auto', 'kanter', 'product', 'exact' or 'grid'.")
+    shape = torch.Size(sample_shape) + batch_shape
+    if not tilted and method != "grid":
+        return _sample_untilted_exact(q, shape, "auto" if method == "exact" else method, generator, device)
+    if method in ("kanter", "product"):
+        raise ValueError(f"The {method!r} sampler draws the untilted law only: use method='auto', 'exact' or 'grid'.")
+    if method == "exact" or (method == "auto" and q == 1.0):
+        if q != 1.0:
+            raise ValueError(f"Exact draws of a tilted mixing law exist only for q = 1 (got q = {q}): use 'grid'.")
+        return torch.exp(_log_xi_q1(nu, rho, shape, batch_shape, generator, device))
+    u = torch.rand(shape, dtype=_DTYPE, device=device, generator=generator)
+    return torch.exp(_grid_log_icdf(q, nu, rho, u, batch_shape, tilted))
+
+
+def _sample_untilted_exact(q: float, shape: torch.Size, method: str, generator, device) -> Tensor:
+    """Exact draws of xi ~ F_q, 0 < q < 2, by the Kanter or the product sampler (see sample_qexponential_mixing)."""
     if method not in ("auto", "kanter", "product"):
         raise ValueError(f"Unknown sampler {method!r}: use 'auto', 'kanter' or 'product'.")
     index = _rational_index(q) if method != "kanter" else None
@@ -720,7 +1796,40 @@ def sample_qexponential_mixing(
 
 def _sample_untilted(power: Tensor, shape: torch.Size, device, generator=None) -> Tensor:
     """Exact draws of xi ~ F_q, 0 < q < 2 (:func:`sample_qexponential_mixing` with `method="auto"`)."""
-    return sample_qexponential_mixing(power, shape, generator=generator, device=device)
+    return _sample_untilted_exact(float(power.detach()), torch.Size(shape), "auto", generator, device)
+
+
+def qexponential_mixing_icdf(
+    power: Union[Tensor, Number],
+    value: Tensor,
+    nu: Union[Tensor, Number] = 0.0,
+    rho: Union[Tensor, Number] = 0.0,
+) -> Tensor:
+    r"""
+    The inverse CDF of :math:`F_q^{(\nu,\rho)}` (in double precision) on the cached table of the log density of
+    :math:`\log\xi` (:math:`2^{14}` nodes): the log density is linear between the nodes it uses, so the CDF and its
+    inverse are in closed form (the `'grid'` method of :meth:`QExponentialMixing.icdf`). No quadrature nodes are
+    placed, so a new tilt costs a fraction of a millisecond; laws too narrow for the table (:math:`\nu` of the order of
+    :math:`10^4` to :math:`10^5` or more) are refined on their own window. For the untilted law the grid is built once
+    per power, which makes the white-noise map :math:`\xi=F_q^{-1}(\Phi(w))` cheap. The CDF errors are about
+    :math:`10^{-6}` to :math:`10^{-5}`. No gradient with respect to :math:`q,\nu,\rho`; differentiable in `value`.
+
+    :param power: The power :math:`q\in(0,2]`.
+    :param value: Probabilities, of shape `sample_shape x batch_shape` (or broadcastable to it), with `batch_shape`
+        the broadcast shape of `nu` and `rho`.
+    :param nu: The tilt :math:`\nu` (Default: 0).
+    :param rho: The tilt :math:`\rho\ge0` (Default: 0).
+    """
+    q_t = _as_power(power)
+    _check_power(q_t)
+    batch_shape = _tilt_shape(nu, rho)
+    if not bool(((value >= 0) & (value <= 1)).all()):
+        raise ValueError("The probabilities of the inverse CDF must be in [0, 1].")
+    if _is_two(q_t):
+        return torch.ones(torch.broadcast_shapes(value.shape, batch_shape), dtype=_DTYPE, device=value.device)
+    _check_tilts(float(q_t), nu, rho)
+    tilted = _nonzero(nu) or _nonzero(rho)
+    return torch.exp(_grid_log_icdf(float(q_t), nu, rho, value, batch_shape, tilted))
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -779,6 +1888,7 @@ class QExponentialMixing(Distribution):
         self.nu, self.rho = nu, rho
         super().__init__(batch_shape=self.nu.shape, validate_args=validate_args)
         self._quad = None
+        self._tilted = None
         if self._validate_args and not _is_two(power):
             improper = (rho.detach() == 0) & (nu.detach() >= float(power.detach()) + 1.0)
             if bool(improper.any()):
@@ -796,7 +1906,9 @@ class QExponentialMixing(Distribution):
 
     @property
     def is_tilted(self) -> bool:
-        return bool((self.nu.detach() != 0).any() or (self.rho.detach() != 0).any())
+        if self._tilted is None:
+            self._tilted = bool((self.nu.detach() != 0).any() or (self.rho.detach() != 0).any())
+        return self._tilted
 
     @property
     def _constant_untilted(self) -> bool:
@@ -810,11 +1922,19 @@ class QExponentialMixing(Distribution):
         return not (torch.is_grad_enabled() and (self.nu.requires_grad or self.rho.requires_grad))
 
     @property
+    def _shared_untilted(self) -> bool:
+        """Untilted law with no parameter that requires a gradient: its quadrature is shared (built once per power)."""
+        return not (self.power.requires_grad or self.nu.requires_grad or self.rho.requires_grad or self.is_tilted)
+
+    @property
     def quadrature(self) -> _TiltedQuadrature:
         if self._quad is None:
             if self.is_degenerate:
                 raise RuntimeError("No quadrature for q = 2 (point mass at 1).")
-            self._quad = _TiltedQuadrature(self.power, self.nu, self.rho)
+            if self._shared_untilted:
+                self._quad = _untilted_quadrature(float(self.power), self.nu.device).expand(self.batch_shape)
+            else:
+                self._quad = _TiltedQuadrature(self.power, self.nu, self.rho)
         return self._quad
 
     def _out(self, x: Tensor) -> Tensor:
@@ -831,6 +1951,7 @@ class QExponentialMixing(Distribution):
         new.nu = self.nu.expand(batch_shape)
         new.rho = self.rho.expand(batch_shape)
         new._quad = None
+        new._tilted = self._tilted
         super(QExponentialMixing, new).__init__(batch_shape, validate_args=False)
         new._validate_args = self._validate_args
         return new
@@ -900,7 +2021,10 @@ class QExponentialMixing(Distribution):
         s = quad.nodes
         log_dens = _log_p(s, q) - s + 0.5 * nu * s - 0.5 * rho * torch.exp(s)
         log_dens = log_dens - quad.log_M.unsqueeze(-1)
-        return self._out(-(torch.exp(quad.log_weights()) * log_dens).sum(-1))
+        weights = torch.exp(quad.log_weights())
+        # nodes of zero weight may have a log density of -inf (q = 1 at the far left): leave them out
+        log_dens = torch.where(weights > 0, log_dens, torch.zeros_like(log_dens))
+        return self._out(-(weights * log_dens).sum(-1))
 
     def gauss_rule(self, num_nodes: int = 16) -> Tuple[Tensor, Tensor]:
         r"""
@@ -953,9 +2077,30 @@ class QExponentialMixing(Distribution):
         res = torch.where(s > nodes[..., -1:], 1.0, res)
         return self._out(_batch_first(res, sample_shape))
 
-    def icdf(self, value: Tensor) -> Tensor:
+    def icdf(self, value: Tensor, method: str = "quadrature") -> Tensor:
+        r"""
+        The inverse CDF of :math:`\xi`.
+
+        :param value: Probabilities, of shape `sample_shape x batch_shape` (or broadcastable to it).
+        :param method: `'quadrature'` (default): linear interpolation of the CDF of the adaptive quadrature,
+            differentiable in `value` and in :math:`q,\nu,\rho`. For the untilted law with constant parameters the
+            quadrature is built once per power and shared, so a new object costs no more than a reused one.
+            `'grid'`: the inverse of a piecewise exponential CDF on the nodes of the cached table of the log density
+            of :math:`\log\xi` (:math:`2^{14}` nodes), which places no quadrature nodes and so is faster for a new
+            tilt; no gradient with respect to :math:`q,\nu,\rho`, but differentiable in `value`. Laws too narrow for
+            the table (:math:`\nu` of the order of :math:`10^4` or more) use the adaptive quadrature.
+        """
+        if method not in ("quadrature", "grid"):
+            raise ValueError(f"Unknown method {method!r}: use 'quadrature' or 'grid'.")
         if self.is_degenerate:
             return self._out(torch.ones_like(value, dtype=_DTYPE))
+        if method == "grid":
+            log_xi = _grid_log_icdf(float(self.power), self.nu, self.rho, value, self.batch_shape, self.is_tilted)
+            return self._out(torch.exp(log_xi))
+        if self._shared_untilted:
+            full = torch.broadcast_shapes(value.shape, self.batch_shape)
+            quad = _untilted_quadrature(float(self.power), self.nu.device)
+            return self._out(torch.exp(quad.icdf(value.expand(full))))
         return self._out(torch.exp(self.quadrature.icdf(value)))
 
     # ---------------------------------------------------------------- sampling
@@ -978,9 +2123,43 @@ class QExponentialMixing(Distribution):
             base_samples = torch.rand(shape, dtype=_DTYPE, device=self.nu.device)
         return self._out(torch.exp(self.quadrature.icdf(base_samples)))
 
-    def sample(self, sample_shape: torch.Size = torch.Size()) -> Tensor:
+    def sample(
+        self,
+        sample_shape: torch.Size = torch.Size(),
+        method: str = "auto",
+        generator: Optional[torch.Generator] = None,
+    ) -> Tensor:
+        r"""
+        Draws of :math:`\xi`, without gradients.
+
+        :param sample_shape: Shape of the draws (before `batch_shape`).
+        :param method: `'auto'` (default): exact draws where they exist, else `'grid'`. Exact draws exist for the
+            untilted law (:func:`sample_qexponential_mixing`) and, for :math:`q=1`, for every tilt (:math:`\xi` is
+            then generalized inverse Gaussian). `'grid'`: :meth:`icdf` with `method='grid'` at uniform variates (a
+            fraction of a millisecond for a new tilt). `'exact'`: exact draws (an error where there are none).
+            `'quadrature'`: the draws of :meth:`rsample` under `torch.no_grad()` (the inverse CDF of the adaptive
+            quadrature, and exact draws for the untilted law).
+        :param generator: Optional random number generator.
+        """
+        if method not in ("auto", "grid", "exact", "quadrature"):
+            raise ValueError(f"Unknown method {method!r}: use 'auto', 'grid', 'exact' or 'quadrature'.")
+        device = self.nu.device
         with torch.no_grad():
-            return self.rsample(sample_shape)
+            if self.is_degenerate:
+                return torch.ones(self._extended_shape(sample_shape), dtype=self._dtype, device=device)
+            if method != "quadrature":
+                q, nu, rho = float(self.power), self.nu, self.rho
+                tilted = self.is_tilted
+                return self._out(
+                    _sample_mixing(q, nu, rho, sample_shape, self.batch_shape, tilted, method, generator, device)
+                )
+            if generator is None:
+                return self.rsample(sample_shape)
+            shape = self._extended_shape(sample_shape)
+            if not self.is_tilted:
+                return self._out(_sample_untilted(self.power, shape, device, generator))
+            u = torch.rand(shape, dtype=_DTYPE, device=device, generator=generator)
+            return self._out(torch.exp(self.quadrature.icdf(u)))
 
     def __repr__(self) -> str:
         return (

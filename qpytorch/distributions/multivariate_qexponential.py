@@ -19,6 +19,7 @@ from gpytorch.distributions.distribution import Distribution
 
 from .. import settings
 from ..utils.warnings import NumericalWarning
+from .qexponential import _ZERO_TILT_RHO
 from .qexponential_mixing import QExponentialMixing, _as_power, _is_two, log_M
 
 
@@ -426,6 +427,9 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
             self._validate_sample(value)
 
         diff = value - self.loc
+        if diff.size(-1) == 0:  # an empty event (every coordinate masked out): its log density is 0
+            shape = torch.broadcast_shapes(diff.shape[:-1], self.batch_shape)
+            return diff.new_zeros(shape) + 0.0 * (diff.sum(-1) + self.loc.sum(-1))
         inv_quad, logdet = self._inv_quad_logdet(diff)
         d = diff.size(-1)
         res = -0.5 * (logdet + d * math.log(2 * math.pi))
@@ -448,9 +452,24 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
         res = 0.5 * (d * math.log(2 * math.pi) + logdet)
         if self.is_gaussian:
             return res + 0.5 * d
+        rho = self.rho
+        if rho.requires_grad and torch.is_grad_enabled() and bool((rho.detach() == 0).any()):
+            # the derivatives of a Gauss rule in log(xi) are not defined at rho = 0 (the moments of log(xi) have
+            # unbounded derivatives in rho there): the value at rho = 0, the derivatives at rho = 1e-8 (an
+            # approximation of the right derivative)
+            with torch.no_grad():
+                value = self._entropy_terms(num_nodes, d, self.mixing, rho)
+            shifted = rho + _ZERO_TILT_RHO * (rho.detach() == 0)
+            terms = self._entropy_terms(num_nodes, d, QExponentialMixing(self.power, self.nu, shifted), shifted)
+            terms = terms + (value - terms).detach()
+        else:
+            terms = self._entropy_terms(num_nodes, d, self.mixing, rho)
+        return res + terms.to(res.dtype)
+
+    def _entropy_terms(self, num_nodes: int, d: int, mixing: QExponentialMixing, rho: Tensor) -> Tensor:
+        r""":math:`\log M_\nu(\rho)-\mathbb E\log M_{\nu+N}(\rho+r)` of :meth:`entropy` (double precision)."""
         from scipy.special import roots_genlaguerre, roots_hermite
 
-        mixing = self.mixing
         xi, log_w = mixing.gauss_rule(num_nodes)  # mix_batch x K
         if d <= 400:
             x, w = roots_genlaguerre(num_nodes, d / 2.0 - 1.0)  # R/2 ~ Gamma(d/2)
@@ -462,13 +481,12 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
             log_wR = torch.log(torch.as_tensor(w / math.sqrt(math.pi), dtype=torch.float64))
         R, log_wR = R.to(xi.device), log_wR.to(xi.device)
         nu = self.nu.to(torch.float64).unsqueeze(-1).unsqueeze(-1)
-        rho = self.rho.to(torch.float64).unsqueeze(-1).unsqueeze(-1)
+        rho = rho.to(torch.float64).unsqueeze(-1).unsqueeze(-1)
         r = R / xi.to(torch.float64).unsqueeze(-1)  # mix_batch x K x G
         lm = log_M(self.power, nu + d, rho + r)
         w = torch.exp(log_w.to(torch.float64).unsqueeze(-1) + log_wR)
         e_lm = (w * lm).sum((-1, -2))
-        res = res + (mixing.log_normalizer().to(torch.float64) - e_lm).to(res.dtype)
-        return res
+        return mixing.log_normalizer().to(torch.float64) - e_lm
 
     def zero_mean_qep_samples(
         self,

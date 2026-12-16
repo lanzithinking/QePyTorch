@@ -195,7 +195,10 @@ class ExactQEP(QEP):
                 "all test independent caches exist. Call the model on some data first!"
             )
 
-        model_batch_shape = self.train_inputs[0].shape[:-2]
+        # the batch shape of the model's outputs: that of its inputs, or of its parameters at shared inputs
+        model_batch_shape = torch.broadcast_shapes(
+            self.train_inputs[0].shape[:-2], self.prediction_strategy.train_prior_dist.batch_shape
+        )
 
         if not isinstance(inputs, list):
             inputs = [inputs]

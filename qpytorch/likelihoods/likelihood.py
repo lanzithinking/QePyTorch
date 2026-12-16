@@ -446,6 +446,12 @@ class _OneDimensionalLikelihood(Likelihood, ABC):
     def log_marginal(
         self, observations: Tensor, function_dist: Union[MultivariateNormal, MultivariateQExponential], *args: Any, **kwargs: Any
     ) -> Tensor:
-        prob_lambda = lambda function_samples: self.forward(function_samples).log_prob(observations).exp()
-        prob = self.quadrature(prob_lambda, function_dist)
-        return prob.log()
+        r"""
+        :math:`\log\mathbb E_{f}[p(y\mid f)]` for each observation, by quadrature in the log domain (adaptive where
+        the likelihood is narrow or far in a tail of :math:`f`, e.g. for large counts; see
+        :meth:`~qpytorch.utils.quadrature.QExponentialQuadrature1D.log_forward`).
+        """
+        log_prob_lambda = lambda function_samples: self.forward(function_samples, *args, **kwargs).log_prob(
+            observations
+        )
+        return self.quadrature.log_forward(log_prob_lambda, function_dist)

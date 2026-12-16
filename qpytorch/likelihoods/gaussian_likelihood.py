@@ -14,18 +14,31 @@ from torch.distributions import Distribution, Normal
 
 from .. import settings
 from ..constraints import Interval
-from ..distributions import base_distributions, MultivariateNormal
+from ..distributions import base_distributions, MultivariateNormal, NoisyMultivariateQExponential
 from ..distributions._observed import observed_covariance_mask, select_observed
 from ..priors import Prior
+from ..utils.quadrature import _uses_mixing, mixing_gauss_rule
 from ..utils.warnings import GPInputWarning
 from .likelihood import Likelihood
 from .noise_models import FixedGaussianNoise, HomoskedasticNoise, Noise
 
 
 class _GaussianLikelihoodBase(Likelihood):
-    """Base class for Gaussian Likelihoods, supporting general heteroskedastic noise models."""
+    r"""
+    Base class for Gaussian Likelihoods, supporting general heteroskedastic noise models.
+
+    For a consistent :class:`~qpytorch.distributions.MultivariateQExponential` input
+    :math:`q(\mathbf f,\xi)=F_q^{(\nu,\rho)}(\xi)\,\mathcal N(\mathbf m,\mathbf S/\xi)` (:math:`q<2`), the expected
+    log-likelihood uses the variance :math:`\mathrm{Var}_q f_i=\mathbb E[\xi^{-1}]S_{ii}` (the square of the
+    distribution's `rescalor` times the diagonal of its scale matrix), and the log marginal (the predictive density
+    :math:`\mathbb E_{F_q^{(\nu,\rho)}}\mathcal N(y_i;m_i,S_{ii}/\xi+\sigma^2_i)`, used by
+    :class:`~qpytorch.mlls.PredictiveLogLikelihood` and the deep sigma point processes) is computed with a
+    `num_mixing_nodes`-point Gauss rule over :math:`\xi`. Gaussian inputs, and the legacy q-exponential distributions
+    of :mod:`qpytorch.legacy` (whose variance is taken as :math:`S_{ii}`), use the Gaussian formulas.
+    """
 
     has_analytic_marginal = True
+    num_mixing_nodes = 32  # the Gauss rule over the mixing variable of a consistent Q-EP input (log_marginal)
 
     def __init__(self, noise_covar: Noise | FixedGaussianNoise, **kwargs: Any) -> None:
         super().__init__()
@@ -47,6 +60,8 @@ class _GaussianLikelihoodBase(Likelihood):
         noise = self._shaped_noise_covar(input.mean.shape, *params, **kwargs).diagonal(dim1=-1, dim2=-2)
         # Potentially reshape the noise to deal with the multitask case
         noise = noise.view(*noise.shape[:-1], *input.event_shape)
+        # a consistent Q-EP input: Var f_i = E[1/xi] S_ii
+        scale = input.rescalor.pow(2).expand(input.mean.shape) if _uses_mixing(input) else None
 
         # Handle NaN values if enabled
         nan_policy = settings.observation_nan_policy.value()
@@ -55,6 +70,8 @@ class _GaussianLikelihoodBase(Likelihood):
             flat = observed_covariance_mask(input, observed)
             noise = select_observed(noise, input, observed)
             target = select_observed(target, input, observed)
+            if scale is not None:
+                scale = select_observed(scale, input, observed)
             input = MultivariateNormal(
                 mean=select_observed(input.mean, input, observed),
                 covariance_matrix=MaskedLinearOperator(input.lazy_covariance_matrix, flat, flat),
@@ -64,6 +81,8 @@ class _GaussianLikelihoodBase(Likelihood):
             target = settings.observation_nan_policy._fill_tensor(target)
 
         mean, variance = input.mean, input.variance
+        if scale is not None:
+            variance = variance * scale
         res = ((target - mean).square() + variance) / noise + noise.log() + math.log(2 * math.pi)
         res = res.mul(-0.5)
 
@@ -84,6 +103,8 @@ class _GaussianLikelihoodBase(Likelihood):
     def log_marginal(
         self, observations: Tensor, function_dist: MultivariateNormal, *params: Any, **kwargs: Any
     ) -> Tensor:
+        if _uses_mixing(function_dist):
+            return self._log_marginal_mixing(observations, function_dist, *params, **kwargs)
         marginal = self.marginal(function_dist, *params, **kwargs)
 
         # Handle NaN values if enabled
@@ -113,9 +134,61 @@ class _GaussianLikelihoodBase(Likelihood):
             res = res.sum(list(range(-1, -num_event_dim, -1)))
         return res
 
+    def _log_marginal_mixing(
+        self, observations: Tensor, function_dist: MultivariateNormal, *params: Any, **kwargs: Any
+    ) -> Tensor:
+        r"""
+        :meth:`log_marginal` for a consistent Q-EP input: :math:`\log\sum_j w_j\mathcal N(y_i;m_i,S_{ii}/\xi_j+
+        \sigma_i^2)` with a Gauss rule :math:`(\xi_j,w_j)` for its mixing law.
+        """
+        mean, variance = function_dist.mean, function_dist.variance  # the diagonal of the scale matrix
+        noise = self._shaped_noise_covar(mean.shape, *params, **kwargs).diagonal(dim1=-1, dim2=-2)
+        noise = noise.view(*noise.shape[:-1], *function_dist.event_shape)
+        xi, w = mixing_gauss_rule(function_dist, self.num_mixing_nodes)  # J x ... (right-aligned to the mean)
+        pad = [1] * (mean.dim() - (xi.dim() - 1))
+        xi, w = xi.reshape(xi.shape[0], *pad, *xi.shape[1:]), w.reshape(w.shape[0], *pad, *w.shape[1:])
+
+        # Handle NaN values if enabled
+        nan_policy = settings.observation_nan_policy.value()
+        if nan_policy == "mask":
+            observed = settings.observation_nan_policy._get_observed(observations, function_dist.event_shape)
+            shape = torch.broadcast_shapes(xi.shape[1:], mean.shape)
+            xi = select_observed(xi.expand(xi.shape[0], *shape), function_dist, observed)
+            w = select_observed(w.expand(w.shape[0], *shape), function_dist, observed)
+            mean, variance, noise, observations = (
+                select_observed(t, function_dist, observed) for t in (mean, variance, noise, observations)
+            )
+        elif nan_policy == "fill":
+            missing = torch.isnan(observations)
+            observations = settings.observation_nan_policy._fill_tensor(observations)
+
+        var = variance / xi + noise
+        log_prob = -0.5 * ((observations - mean).square() / var + var.log() + math.log(2 * math.pi))
+        res = torch.logsumexp(log_prob + w.clamp_min(1e-300).log(), dim=0)
+
+        if nan_policy == "fill":
+            res = res * ~missing
+
+        # Do appropriate summation for multitask Gaussian likelihoods
+        num_event_dim = len(function_dist.event_shape)
+        if num_event_dim > 1 and nan_policy != "mask":
+            res = res.sum(list(range(-1, -num_event_dim, -1)))
+        return res
+
     def marginal(self, function_dist: MultivariateNormal, *params: Any, **kwargs: Any) -> MultivariateNormal:
+        r"""
+        The law of :math:`\mathbf y=\mathbf f+\boldsymbol\varepsilon`: for a Gaussian :math:`\mathbf f`, the Gaussian
+        with the noise added to its covariance; for a consistent Q-EP :math:`\mathbf f` (:math:`q<2`), whose mixing
+        variable does not scale the noise, a :class:`~qpytorch.distributions.NoisyMultivariateQExponential`
+        (:math:`\mathbf y\mid\xi\sim\mathcal N(\boldsymbol\mu,\mathbf C/\xi+\mathbf D)`).
+        """
         mean, covar = function_dist.mean, function_dist.lazy_covariance_matrix
         noise_covar = self._shaped_noise_covar(mean.shape, *params, **kwargs)
+        if _uses_mixing(function_dist):
+            if len(function_dist.event_shape) != 1:
+                raise NotImplementedError("The marginal of a multitask consistent Q-EP input with Gaussian noise.")
+            noise = noise_covar.diagonal(dim1=-1, dim2=-2)
+            return NoisyMultivariateQExponential(function_dist, noise.expand(mean.shape))
         full_covar = covar + noise_covar
         return function_dist.__class__(mean, full_covar)
 

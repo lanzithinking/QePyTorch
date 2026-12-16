@@ -230,14 +230,13 @@ class DefaultPredictionStrategy:
             been added and all test-time caches have been updated.
         """
         multitask = isinstance(full_output, _MULTITASK_DISTS)
-        if not multitask:
-            target_batch_shape = targets.shape[:-1]
-        else:
-            target_batch_shape = targets.shape[:-2]
+        # the batch shape of the joint targets (fantasies, and a model batch that may come from its parameters)
+        target_batch_shape = full_targets.shape[: full_targets.dim() - (2 if multitask else 1)]
 
         full_mean, full_covar = full_output.mean, full_output.lazy_covariance_matrix
 
-        batch_shape = full_inputs[0].shape[:-2]
+        # the batch shape of the joint output (also a batch of model parameters at shared, unbatched inputs)
+        batch_shape = full_output.batch_shape
 
         num_train = self.num_train
         labels = full_targets  # the new strategy flattens the labels itself
@@ -249,7 +248,7 @@ class DefaultPredictionStrategy:
             full_mean = full_mean.reshape(*batch_shape, -1, num_tasks)
             fant_mean = full_mean[..., (num_train // num_tasks) :, :]
             full_targets = full_targets.reshape(*target_batch_shape, -1)
-            flat_targets = targets.reshape(*target_batch_shape, -1)
+            flat_targets = targets.reshape(*targets.shape[:-2], -1)
             flat_fant_mean = fant_mean.reshape(*fant_mean.shape[:-2], -1)
         else:
             full_mean = full_mean.reshape(*batch_shape, -1)
@@ -780,7 +779,8 @@ class InterpolatedPredictionStrategy(DefaultPredictionStrategy):
 
         full_mean, full_covar = full_output.mean, full_output.lazy_covariance_matrix
 
-        batch_shape = full_inputs[0].shape[:-2]
+        # the batch shape of the joint output (also a batch of model parameters at shared, unbatched inputs)
+        batch_shape = full_output.batch_shape
 
         full_mean = full_mean.view(*batch_shape, -1)
         num_train = self.num_train

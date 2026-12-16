@@ -43,6 +43,7 @@ QPyTorch's documentation
    distributions
    priors
    variational
+   mcmc
    optim
    legacy
 

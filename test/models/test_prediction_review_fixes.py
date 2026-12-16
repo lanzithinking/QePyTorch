@@ -3,7 +3,8 @@
 Exact prediction strategies (review of 2026-12-15): fantasies of RFF models keep the mixing law, fantasies with missing
 targets, RFF and SKI predictions with missing targets, multitask fantasies, gradients of the tilt with missing targets,
 online variational conditioning with RFF and SKI kernels. Follow-up review: WISKI predictions with missing targets,
-fantasies with fixed multitask noise in different layouts, singleton fantasy and model batch dimensions.
+fantasies with fixed multitask noise in different layouts, singleton fantasy and model batch dimensions. Review of the
+MCMC and Poisson changes: multitask fantasies of a batch of models from batched parameters at shared inputs.
 """
 
 import unittest
@@ -536,6 +537,106 @@ class _BatchModel(qpytorch.models.ExactQEP):
 
     def forward(self, x):
         return MultivariateQExponential(self.mean_module(x), self.covar_module(x), power=self.power)
+
+
+class _ParameterBatchModel(qpytorch.models.ExactQEP):
+    """Two models of two tasks each at shared, unbatched inputs: the model batch comes from the parameters."""
+
+    def __init__(self, x, y, likelihood, power):
+        super().__init__(x, y, likelihood)
+        self.power = power
+        batch = torch.Size([2, 2])  # models x tasks
+        self.mean_module = qpytorch.means.ConstantMean(batch_shape=batch)
+        self.covar_module = qpytorch.kernels.ScaleKernel(
+            qpytorch.kernels.RBFKernel(batch_shape=batch), batch_shape=batch
+        )
+
+    def forward(self, x):
+        batch = MultivariateQExponential(self.mean_module(x), self.covar_module(x), power=self.power)
+        return qpytorch.distributions.MultitaskMultivariateQExponential.from_batch_qep(batch, task_dim=-1)
+
+
+class TestParameterBatchFantasy(BaseTestCase, unittest.TestCase):
+    """Multitask fantasies of a batch of models whose batch comes from their parameters (review issue 12)."""
+
+    seed = 0
+
+    def _model(self, x, y, q, likelihood=None, state=None):
+        power = torch.tensor(q, dtype=torch.float64)
+        if likelihood is None:
+            likelihood = qpytorch.likelihoods.MultitaskQExponentialLikelihood(
+                num_tasks=2, power=power, batch_shape=torch.Size([2])
+            )
+        model = _ParameterBatchModel(x, y, likelihood, power).double()
+        with torch.no_grad():
+            model.covar_module.base_kernel.lengthscale = torch.tensor([[[[0.3]], [[0.5]]], [[[0.4]], [[0.2]]]])
+            model.mean_module.constant.copy_(torch.tensor([[0.5, -1.0], [1.0, 2.0]]))
+            if state is None and hasattr(likelihood, "noise") and not isinstance(
+                likelihood, qpytorch.likelihoods.MultitaskFixedNoiseQExponentialLikelihood
+            ):
+                likelihood.noise = torch.tensor([[0.05], [0.1]], dtype=torch.float64)
+        if state is not None:
+            model.load_state_dict(state, strict=False)
+        model.eval()
+        return model
+
+    def test_equals_direct_conditioning(self):
+        x = torch.linspace(0, 1, 7, dtype=torch.float64).unsqueeze(-1)
+        y = torch.stack([torch.sin(6 * x[:, 0]), torch.cos(5 * x[:, 0])], -1)
+        xn = torch.tensor([[0.2], [0.55], [0.9]], dtype=torch.float64)
+        yn = torch.tensor([[0.5, 0.1], [-0.2, 0.3], [0.0, 1.0]], dtype=torch.float64)
+        xt = torch.tensor([[0.1], [0.4], [0.75]], dtype=torch.float64)
+        for q in (2.0, 1.0):
+            with torch.no_grad():
+                model = self._model(x, y, q)
+                self.assertEqual(model(xt).mean.shape, torch.Size([2, 3, 2]))
+                pred = model.get_fantasy_model(xn, yn)(xt)
+                ref = self._model(torch.cat([x, xn]), torch.cat([y, yn]), q, state=model.state_dict())(xt)
+            self.assertEqual(pred.mean.shape, ref.mean.shape)
+            self.assertAllClose(pred.mean, ref.mean, rtol=0, atol=1e-6)
+            self.assertAllClose(pred.covariance_matrix, ref.covariance_matrix, rtol=0, atol=1e-6)
+            if q != 2:
+                self.assertAllClose(pred.rho, ref.rho, rtol=1e-6, atol=1e-6)
+
+    def test_fixed_noise(self):
+        # fixed noise of a batch of two models (per point, or per point and task), old and new
+        x = torch.rand(7, 1, dtype=torch.float64)
+        y = torch.randn(2, 7, 2, dtype=torch.float64)
+        xn = torch.rand(2, 1, dtype=torch.float64)
+        yn = torch.randn(2, 2, 2, dtype=torch.float64)
+        xt = torch.rand(3, 1, dtype=torch.float64)
+        power = torch.tensor(1.5, dtype=torch.float64)
+        layout = TestFixedNoiseFantasyLayouts._per_task
+        for old_shape, old_per_task, new_shape, new_per_task in (
+            ((2, 7), False, (2, 2), False),
+            ((2, 2, 7), True, (2, 2, 2), True),
+            ((7,), False, (2,), False),
+        ):
+            old = 0.05 + 0.1 * torch.rand(old_shape, dtype=torch.float64)
+            new = 0.05 + 0.1 * torch.rand(new_shape, dtype=torch.float64)
+            with torch.no_grad():
+                likelihood = qpytorch.likelihoods.MultitaskFixedNoiseQExponentialLikelihood(
+                    num_tasks=2, noise=old, power=power
+                )
+                model = self._model(x, y, 1.5, likelihood)
+                model(xt)
+                pred = model.get_fantasy_model(xn, yn, noise=new)(xt)
+                batch = torch.Size([2])
+                noise = torch.cat(
+                    [
+                        layout(old, old_per_task, batch).expand(2, 2, 7),
+                        layout(new, new_per_task, batch).expand(2, 2, 2),
+                    ],
+                    -1,
+                )
+                likelihood = qpytorch.likelihoods.MultitaskFixedNoiseQExponentialLikelihood(
+                    num_tasks=2, noise=noise, power=power
+                )
+                ref = self._model(torch.cat([x, xn]), torch.cat([y, yn], -2), 1.5, likelihood, model.state_dict())(xt)
+            self.assertEqual(pred.mean.shape, ref.mean.shape)
+            self.assertAllClose(pred.mean, ref.mean, rtol=0, atol=1e-6)
+            self.assertAllClose(pred.variance, ref.variance, rtol=0, atol=1e-6)
+            self.assertAllClose(pred.rho, ref.rho, rtol=1e-6, atol=1e-6)
 
 
 if __name__ == "__main__":

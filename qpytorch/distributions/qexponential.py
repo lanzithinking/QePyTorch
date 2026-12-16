@@ -25,6 +25,9 @@ def _as_tilt(value: Union[Tensor, Number], like: Tensor) -> Tensor:
     return torch.tensor(float(value), dtype=torch.float64, device=like.device)
 
 
+_ZERO_TILT_RHO = 1e-8  # where the tilt derivatives of the entropy are taken at zero tilt
+
+
 class QExponential(Distribution):
     r"""
     Creates a (consistent) univariate q-exponential distribution parameterized by :attr:`loc`, :attr:`scale` and
@@ -269,25 +272,32 @@ class QExponential(Distribution):
         if self.is_gaussian:
             return 0.5 + 0.5 * math.log(2 * math.pi) + log_scale
         q = _as_power(self.power).to(torch.float64)
-        untilted = (1.0 / q + self._log_normalizing_constant()).to(log_scale.dtype) + log_scale
+        untilted = 1.0 / q + self._log_normalizing_constant()  # the entropy of the standardized law
         if self._constant_untilted:
-            return untilted
+            return untilted.to(log_scale.dtype) + log_scale
         from scipy.special import roots_genlaguerre
 
-        xi, log_w = self.mixing.gauss_rule(num_nodes)  # mix_batch x K
+        zero_tilt = not self.is_tilted
+        # at zero tilt (with a gradient for the tilt), the Gauss rule gives only the tilt derivatives: the power is
+        # detached there (its derivative is that of the exact value), and the rule is built at rho = 1e-8, since the
+        # derivatives of a Gauss rule in log(xi) are not defined at rho = 0 (the moments of log(xi) then have
+        # unbounded derivatives in rho): an approximation of the right derivative in rho
+        power = _as_power(self.power).detach() if zero_tilt else self.power
+        rho_t = self.rho + _ZERO_TILT_RHO if zero_tilt else self.rho
+        mixing = QExponentialMixing(power, self.nu, rho_t) if zero_tilt else self.mixing
+        xi, log_w = mixing.gauss_rule(num_nodes)  # mix_batch x K
         x, w = roots_genlaguerre(num_nodes, -0.5)  # z^2/2 ~ Gamma(1/2)
         z2 = torch.as_tensor(2.0 * x, dtype=torch.float64, device=xi.device)
         log_wz = torch.log(torch.as_tensor(w, dtype=torch.float64, device=xi.device)) - math.lgamma(0.5)
         r = z2 / xi.to(torch.float64).unsqueeze(-1)
         nu = self.nu.to(torch.float64).unsqueeze(-1).unsqueeze(-1)
-        rho = self.rho.to(torch.float64).unsqueeze(-1).unsqueeze(-1)
-        lm = log_M(self.power, nu + 1.0, rho + r)
+        rho = rho_t.to(torch.float64).unsqueeze(-1).unsqueeze(-1)
+        lm = log_M(power, nu + 1.0, rho + r)
         e_lm = (torch.exp(log_w.to(torch.float64).unsqueeze(-1) + log_wz) * lm).sum((-1, -2))
-        h = 0.5 * math.log(2 * math.pi) - e_lm + self.mixing.log_normalizer().to(torch.float64)
-        h = h.to(log_scale.dtype) + log_scale
-        if not self.is_tilted:  # zero tilt with a gradient: the exact value, the derivatives of the Gauss rule
+        h = 0.5 * math.log(2 * math.pi) - e_lm + mixing.log_normalizer().to(torch.float64)  # standardized
+        if zero_tilt:  # the exact value, with the tilt derivatives of the Gauss rule
             h = untilted + (h - h.detach())
-        return h
+        return h.to(log_scale.dtype) + log_scale
 
     def __repr__(self) -> str:
         return f"QExponential(loc: {self.loc.size()}, scale: {self.scale.size()}, power: {self.power})"

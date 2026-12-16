@@ -265,6 +265,9 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
 
         mean, covar, power = self.loc, self.lazy_covariance_matrix, self.power
         diff = value - mean
+        if diff.size(-1) == 0:  # an empty event (every coordinate masked out): its log density is 0
+            shape = torch.broadcast_shapes(diff.shape[:-1], covar.batch_shape)
+            return diff.new_zeros(shape) + 0.0 * (diff.sum(-1) + mean.sum(-1))
 
         # Repeat the covar to match the batch shape of diff
         if diff.shape[:-1] != covar.batch_shape:

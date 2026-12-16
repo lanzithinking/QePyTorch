@@ -19,8 +19,10 @@ We implement a custom :obj:`~qpytorch.distributions.MultivariateQExponential` th
 linear algebra operations, which makes this more efficient.
 
 In addition, we implement a :obj:`~qpytorch.distributions.MultitaskMultivariateQExponential` which
-can be used with multi-output Q-exponential process models, and a
-:obj:`~qpytorch.distributions.LocalQExponential` (local mixing: one mixing variable per group of coordinates).
+can be used with multi-output Q-exponential process models, a
+:obj:`~qpytorch.distributions.LocalQExponential` (local mixing: one mixing variable per group of coordinates), and a
+:obj:`~qpytorch.distributions.NoisyMultivariateQExponential`: a consistent q-exponential vector plus Gaussian noise
+(which its mixing variable does not scale), the predictive law of a Gaussian likelihood.
 
 .. note::
 
@@ -99,6 +101,13 @@ MultitaskMultivariateNormal
    :special-members: __getitem__
 
 
+:hlmod:`NoisyMultivariateQExponential`
+---------------------------------------
+
+.. autoclass:: NoisyMultivariateQExponential
+   :members:
+
+
 :hlmod:`Power`
 -----------------------------
 
@@ -116,6 +125,11 @@ MultitaskMultivariateNormal
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. autofunction:: sample_qexponential_mixing
+
+:hlmod:`qexponential_mixing_icdf`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autofunction:: qexponential_mixing_icdf
 
 :hlmod:`qexponential_kappa`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
