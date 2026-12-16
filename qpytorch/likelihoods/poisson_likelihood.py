@@ -126,21 +126,26 @@ def _hard_log_integrals(y: Tensor, m: Tensor, s: Tensor, cap: float, x: Tensor, 
     monotonically to it) and the Laplace scale :math:`\tau`, the Gauss-Hermite rule (`x`, `log_h`) centred at
     :math:`\mu` with scale :math:`\tau` where its nodes stay below the cap, and otherwise a Gauss-Legendre rule on
     each side of :math:`\min(\mu,c)` up to where :math:`\phi` has dropped by 46. The nodes are placed without
-    gradient (the gradient flows through :math:`\phi` at the nodes and through the part above the cap).
+    gradient (the gradient flows through :math:`\phi` at the nodes and through the part above the cap). The log
+    density is in the stable form of :func:`_stable_log_density` for large counts.
     """
     log_2pi = math.log(2.0 * math.pi)
-    hi, lo, c_y = _count_terms(y)
+    # the log density: the stable form for large counts (_stable_log_density), else the direct one
+    terms = _count_terms(y) if _large_counts(y) else ((y + 1).lgamma(),)
+
+    def log_lik(f: Tensor, i: Optional[Tensor]) -> Tensor:
+        # log Poisson(y; e^f) for f <= cap at nodes f (entries x nodes) of the entries i (all if None)
+        yi, *ti = (t if i is None else t[i] for t in (y, *terms))
+        yi, ti = yi.unsqueeze(-1), [t.unsqueeze(-1) for t in ti]
+        if len(ti) == 1:
+            return (yi * f).masked_fill(yi == 0, 0.0) - f.exp() - ti[0]
+        t = (f - ti[0]) - ti[1]
+        return torch.where(yi == 0, -f.exp(), -yi * (torch.expm1(t) - t) - ti[2])
 
     def phi(f: Tensor, i: Optional[Tensor], m: Tensor, s: Tensor) -> Tensor:
-        # log Poisson(y; e^f) + log N(f; m, s^2) for f <= cap (as _stable_log_density) at nodes f (entries x nodes)
-        # of the entries i (all if None)
-        yi, hii, loi, ci = (t if i is None else t[i] for t in (y, hi, lo, c_y))
-        t = (f - hii.unsqueeze(-1)) - loi.unsqueeze(-1)
-        log_lik = torch.where(
-            (yi == 0).unsqueeze(-1), -f.exp(), -yi.unsqueeze(-1) * (torch.expm1(t) - t) - ci.unsqueeze(-1)
-        )
+        # log Poisson(y; e^f) + log N(f; m, s^2) for f <= cap
         m, s = m.unsqueeze(-1), s.unsqueeze(-1)
-        return log_lik - 0.5 * ((f - m) / s).square() - s.log() - 0.5 * log_2pi
+        return log_lik(f, i) - 0.5 * ((f - m) / s).square() - s.log() - 0.5 * log_2pi
 
     with torch.no_grad():
         md, sd = m.detach(), s.detach()
@@ -154,7 +159,7 @@ def _hard_log_integrals(y: Tensor, m: Tensor, s: Tensor, cap: float, x: Tensor, 
             e = mode.exp()
             step = (y - e - (mode - md) / var) / (e + 1.0 / var)
             mode = mode + step
-            if bool((step.abs() <= 1e-13 * (1.0 + mode.abs())).all()):
+            if bool((step.abs() <= 1e-10 * (1.0 + mode.abs())).all()):  # then about 1e-20 from the mode
                 break
         tau = (mode.exp() + 1.0 / var).rsqrt()
         inside = mode + math.sqrt(2.0) * float(x.abs().max()) * tau <= cap
@@ -186,7 +191,7 @@ def _hard_log_integrals(y: Tensor, m: Tensor, s: Tensor, cap: float, x: Tensor, 
                 log_ds.append((half * w).log())
             nodes, log_ds = torch.cat(nodes, -1), torch.cat(log_ds, -1)
         below = below.index_put((i_out,), (phi(nodes, i_out, m[i_out], s[i_out]) + log_ds).logsumexp(-1))
-    tail = _stable_log_density(torch.full_like(y, cap), y, torch.full_like(y, math.exp(cap)))
+    tail = log_lik(torch.full_like(y, cap).unsqueeze(-1), None).squeeze(-1)
     return torch.logaddexp(below, tail + torch.special.log_ndtr((m - cap) / s))
 
 
@@ -202,9 +207,10 @@ def _log_link_marginal(observations: Tensor, function_dist: Any, max_log_rate: f
     :math:`\log\mathbb E_f[\mathrm{Poisson}(y;e^{\min(f,f_{\max})})]` for each observation: the rule of
     :meth:`~qpytorch.utils.quadrature.QExponentialQuadrature1D.log_forward` (a Gauss rule over the mixing variable
     of a consistent q-exponential :math:`f`, Gauss-Hermite given it), where the entries (observations and mixing nodes)
-    it does not resolve, those whose mass reaches the cap :math:`f_{\max}` and, in single precision, large counts
-    are computed by :func:`_hard_log_integrals` (in double precision), gathered. Derivatives are analytic (no autograd:
-    usable in inference mode), and the counts are checked and :math:`\log y!` computed once.
+    it does not resolve and those whose mass reaches the cap :math:`f_{\max}` are computed by
+    :func:`_hard_log_integrals` (in double precision), gathered; large counts use the stable form of the log density
+    (:func:`_stable_log_density`). Derivatives are analytic (no autograd: usable in inference mode), and the counts are
+    checked and :math:`\log y!` computed once.
     """
     means, variances = function_dist.mean, function_dist.variance
     dtype = means.dtype if means.dtype in (torch.float32, torch.float64) else torch.float32
@@ -229,15 +235,13 @@ def _log_link_marginal(observations: Tensor, function_dist: Any, max_log_rate: f
     values = _log_link_values((sd * math.sqrt(2.0) * x + means).clamp_max(cap), y, log_factorial, stable)
     terms = values + log_h + log_w
     entries = terms.logsumexp(0)  # J x ... x n
-    with torch.no_grad():  # the entries the rule does not resolve (see log_forward), or reaches the cap
-        inner = terms - log_w
-        share = torch.exp(inner - inner.logsumexp(0, keepdim=True)).amax(0)
-        k = inner.argmax(0)
+    with torch.no_grad():  # the entries the rule does not resolve (see log_forward), or whose mass reaches the cap
+        top = terms.amax(0)  # the largest term: its share of the entry, and whether it is at an outermost node
         limit = 1.35 * float(quadrature.weights.max()) / math.sqrt(math.pi)
-        hard = (share > limit) | (k == 0) | (k == x.shape[0] - 1)
+        hard = (top - entries > math.log(limit)) | (terms[0] == top) | (terms[-1] == top)
         s0, m0 = sd.squeeze(0).expand(entries.shape), means.expand(entries.shape)
         tail = _log_link_values(torch.full_like(s0, cap), y.expand(entries.shape), log_factorial, stable)
-        hard |= tail + torch.special.log_ndtr((m0 - cap) / s0) > inner.logsumexp(0) - 40.0
+        hard |= tail + torch.special.log_ndtr((m0 - cap) / s0) > entries - log_w.squeeze(0) - 40.0
         index = hard.reshape(-1).nonzero().squeeze(-1)
     if index.numel():
         work = torch.float64 if means.device.type != "mps" else dtype
