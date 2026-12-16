@@ -100,6 +100,27 @@ class TestLogLinkDistribution(BaseTestCase, unittest.TestCase):
             with self.assertRaises(ValueError):
                 PoissonLikelihood(link="exp", max_log_rate=cap)
 
+    def test_broadcasting_and_gradient(self):
+        # the rate e^f is computed once and log y! on the counts alone: counts broadcast against rates with more
+        # dimensions (quadrature nodes x batch) or fewer (sample dimensions), and the gradient is y - e^f
+        likelihood = PoissonLikelihood(link="exp")
+        f = torch.randn(7, 2, 5, dtype=torch.float64, requires_grad=True)
+        y = torch.tensor([[0.0, 1.0, 3.0, 2.0, 8.0], [4.0, 0.0, 1.0, 6.0, 2.0]], dtype=torch.float64)
+        for counts in (y, torch.stack([y, y + 1.0, 0.0 * y]).unsqueeze(1)):
+            log_prob = likelihood(f).log_prob(counts)
+            expected = torch.distributions.Poisson(f.detach().exp()).log_prob(counts)
+            self.assertEqual(log_prob.shape, expected.shape)
+            self.assertAllClose(log_prob, expected, rtol=1e-12, atol=1e-12)
+            (grad,) = torch.autograd.grad(log_prob.sum(), f)
+            slope = (counts - f.detach().exp()).sum_to_size(f.shape)
+            self.assertAllClose(grad, slope, rtol=1e-12, atol=1e-12)
+        # zero rates: a count of 0 has log density 0 and gradient 0, a positive count -inf
+        f = torch.tensor([-math.inf, -math.inf, 0.0], requires_grad=True)
+        log_prob = likelihood(f).log_prob(torch.tensor([0.0, 2.0, 0.0]))
+        self.assertEqual(log_prob.tolist(), [0.0, -math.inf, -1.0])
+        (grad,) = torch.autograd.grad(log_prob[[0, 2]].sum(), f)
+        self.assertEqual(grad.tolist(), [0.0, 0.0, -1.0])
+
     def test_sampler_shares_the_log_density(self):
         # the MCMC samplers use the same capped log density, up to the constant -log y!
         likelihood = PoissonLikelihood(link="exp", max_log_rate=5.0)

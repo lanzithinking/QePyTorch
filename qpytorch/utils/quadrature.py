@@ -101,9 +101,10 @@ class QExponentialQuadrature1D(GaussHermiteQuadrature1D):
         carries more than 1.35 times the largest Gauss-Hermite weight share, a share of the mass at which the error of
         the rule reaches about :math:`10^{-9}` for Poisson counts, or the largest term is at an outermost node: the
         integrand is narrow or far in a tail of the marginal), the Gauss-Hermite rule is centred at the mode of the
-        integrand, with the
-        Laplace scale, for every marginal (adaptive Gauss-Hermite quadrature; the nodes are placed without gradient,
-        the gradient flows through the log density of the marginal at the nodes and through `log_func`).
+        integrand, with the Laplace scale (adaptive Gauss-Hermite quadrature; the nodes are placed without gradient,
+        the gradient flows through the log density of the marginal at the nodes and through `log_func`). The other
+        entries keep the plain rule. The mode is found with derivatives of `log_func` by autograd, or by central
+        differences in inference mode (where autograd is not available).
         """
         rule = mixing_gauss_rule(dists, self.num_mixing_nodes)
         means, variances = dists.mean, dists.variance
@@ -127,20 +128,23 @@ class QExponentialQuadrature1D(GaussHermiteQuadrature1D):
                 k = inner.argmax(0)
                 edge = (k == 0) | (k == x.shape[0] - 1)
                 limit = 1.35 * float(self.weights.max()) / math.sqrt(math.pi)
-                poor = bool(((share > limit) | edge).any())
-            if poor:
-                terms = self._adaptive_terms(log_func, means, sd, x, log_h, log_w, values)
+                poor = (share > limit) | edge  # J x ...
+            if bool(poor.any()):
+                adapted = self._adaptive_terms(log_func, means, sd, x, log_h, log_w, values, poor)
+                terms = torch.where(poor, adapted, terms)
         return terms.logsumexp(0).logsumexp(0)
 
     @staticmethod
-    def _adaptive_terms(log_func, means, sd, x, log_h, log_w, values, steps: int = 30) -> Tensor:
+    def _adaptive_terms(log_func, means, sd, x, log_h, log_w, values, poor: Tensor, steps: int = 30) -> Tensor:
         r"""
         The log terms of the Gauss-Hermite rule centred at the mode :math:`\mu_*` of
         :math:`\phi(f)=\text{log\_func}(f)+\log\mathcal N(f;m,s^2)` with the scale
         :math:`\tau=(-\phi''(\mu_*))^{-1/2}`: :math:`\log h_k/\sqrt\pi+\text{log\_func}(f_k)+\log\mathcal N(f_k;m,s^2)
         -\log\mathcal N(f_k;\mu_*,\tau^2)` at :math:`f_k=\mu_*+\sqrt2\tau x_k`. The mode is found by safeguarded
-        Newton steps from the best node of the plain rule.
+        Newton steps from the best node of the plain rule, until they are below a few units of the precision for the
+        entries `poor` (the only ones used).
         """
+        inference = torch.is_inference_mode_enabled()
         with torch.no_grad():
             m, s = means.detach().unsqueeze(0), sd.detach()  # 1 x J x ...
             prior = values.detach() - 0.5 * ((x * math.sqrt(2.0)) ** 2)
@@ -148,21 +152,27 @@ class QExponentialQuadrature1D(GaussHermiteQuadrature1D):
             f = (m + math.sqrt(2.0) * s * x).expand(prior.shape).gather(0, start).squeeze(0)  # J x ...
             m, s = m.squeeze(0).expand(f.shape), s.squeeze(0).expand(f.shape)
             curv = -1.0 / s.square()
+            tol = max(1e-10, 32.0 * torch.finfo(f.dtype).eps)
             for _ in range(steps):
-                with torch.enable_grad():
-                    v = f.clone().requires_grad_(True)
-                    (g,) = torch.autograd.grad(log_func(v).sum(), v, create_graph=True)
-                    if g.requires_grad:
-                        (h,) = torch.autograd.grad(g.sum(), v)
-                    else:  # log_func linear in f
-                        h = torch.zeros_like(g)
+                if inference:  # central differences at a step of 1e-3 of the current scale
+                    d = 1e-3 * (-curv).rsqrt()
+                    lower, centre, upper = log_func(f - d), log_func(f), log_func(f + d)
+                    g, h = (upper - lower) / (2.0 * d), (upper - 2.0 * centre + lower) / d.square()
+                else:
+                    with torch.enable_grad():
+                        v = f.clone().requires_grad_(True)
+                        (g,) = torch.autograd.grad(log_func(v).sum(), v, create_graph=True)
+                        if g.requires_grad:
+                            (h,) = torch.autograd.grad(g.sum(), v)
+                        else:  # log_func linear in f
+                            h = torch.zeros_like(g)
                 g, h = g.detach() - (f - m) / s.square(), h.detach() - 1.0 / s.square()
                 ok = torch.isfinite(g) & torch.isfinite(h) & (h < 0)
                 curv = torch.where(ok, h, -1.0 / s.square())
                 step = (-g / curv).clamp(-10.0 * s, 10.0 * s)
                 step = torch.where(torch.isfinite(step), step, torch.zeros_like(step))
                 f = f + step
-                if bool((step.abs() <= 1e-10 * (s + f.abs())).all()):
+                if bool(((step.abs() <= tol * (s + f.abs())) | ~poor).all()):
                     break
             tau = (-curv).rsqrt()
             mode = f
