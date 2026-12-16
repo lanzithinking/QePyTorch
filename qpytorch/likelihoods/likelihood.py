@@ -421,6 +421,15 @@ except ImportError:
             warnings.warn("name_prefix is only used for likelihoods that are integrated with Pyro.", RuntimeWarning)
 
 
+def _result_dims(observations: Any, function_dist: Any) -> dict:
+    """
+    `{"num_dims": n}` for the quadrature where the observations have more dimensions (leading batch dimensions) than
+    the marginals of `function_dist`, so that the quadrature dimensions stay ahead of them; else `{}`.
+    """
+    num_dims = len(getattr(observations, "shape", ()))
+    return {"num_dims": num_dims} if num_dims > function_dist.mean.dim() else {}
+
+
 class _OneDimensionalLikelihood(Likelihood, ABC):
     r"""
     A specific case of :obj:`~qpytorch.likelihoods.Likelihood` when the GP (QEP) represents a one-dimensional
@@ -440,7 +449,7 @@ class _OneDimensionalLikelihood(Likelihood, ABC):
         log_prob_lambda = lambda function_samples: self.forward(function_samples, *args, **kwargs).log_prob(
             observations
         )
-        log_prob = self.quadrature(log_prob_lambda, function_dist)
+        log_prob = self.quadrature(log_prob_lambda, function_dist, **_result_dims(observations, function_dist))
         return log_prob
 
     def log_marginal(
@@ -454,4 +463,4 @@ class _OneDimensionalLikelihood(Likelihood, ABC):
         log_prob_lambda = lambda function_samples: self.forward(function_samples, *args, **kwargs).log_prob(
             observations
         )
-        return self.quadrature.log_forward(log_prob_lambda, function_dist)
+        return self.quadrature.log_forward(log_prob_lambda, function_dist, **_result_dims(observations, function_dist))

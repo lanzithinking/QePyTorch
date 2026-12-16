@@ -62,6 +62,7 @@ from .latent import (
     _check_start,
     _elliptical_slice,
     _gaussian_noise,
+    _initial_state,
     _likelihood_function,
     _observed_targets,
     _Uniforms,
@@ -539,11 +540,22 @@ class DeepLatentQEP:
         num_chains: int = 10,
         beta: float = 0.05,
         target: float = 0.25,
+        start: str = "prior",
+        init: Optional[Tensor] = None,
     ) -> Dict[str, Union[Tensor, float]]:
         r"""
         Preconditioned Crank-Nicolson on the white noise of both layers (see the module docstring and
-        :meth:`LatentQEP.wn_pcn <qpytorch.mcmc.LatentQEP.wn_pcn>`).
+        :meth:`LatentQEP.wn_pcn <qpytorch.mcmc.LatentQEP.wn_pcn>`). The state of a chain is
+        :math:`(\mathbf z_1,\mathbf z_2,w_1,w_2)` (`n + m + 2` numbers in this order; :math:`(\mathbf z_1,\mathbf z_2)`,
+        `n + m`, for :math:`q=2`).
 
+        :param start: Where the chains start (unless `init` is given): `"prior"`, a draw of the prior (standard normal);
+            `"identity"`, the identity warp :math:`h(t)=t` (:math:`\mathbf z_1=\mathbf 0` and :math:`w_1=0`, the median
+            of :math:`\xi_1`) with :math:`\mathbf z_2` and :math:`w_2` drawn from the prior (a prior draw with those
+            entries set to 0). With a wiggly warp the posterior can be multimodal (folded warps), and chains started
+            from prior draws can stay in a minor mode: the identity warp avoids the folds.
+        :param init: The starting states (`num_chains x (n + m + 2)`, or `n + m + 2` for all chains; `n + m` for
+            :math:`q=2`), in the order above.
         :return: dict with the kept draws `u` and `h` (`num_chains x S x n`), `inv_xi1` and `inv_xi2`
             (`num_chains x S`), `time` (seconds), `acceptance` (after the burn-in) and `beta` (the final step size).
         """
@@ -571,7 +583,15 @@ class DeepLatentQEP:
             return h, v, s1, s2
 
         zero = torch.zeros(C, dtype=dt, device=dev)
-        state = torch.randn(C, dim, dtype=dt, device=dev, generator=generator)
+        if start not in ("prior", "identity"):
+            raise ValueError(f"Unknown start {start!r}: use 'prior' or 'identity'.")
+        if init is not None and start != "prior":
+            raise ValueError("Give either a starting state (init) or a start, not both.")
+        state = _initial_state(init, C, dim, dt, dev, generator)
+        if start == "identity":  # h = t: z1 = 0 and w1 = 0
+            state[:, :n] = 0.0
+            if mixing:
+                state[:, n + m] = 0.0
         h, v, s1, s2 = latent(state)
         ll = self.log_likelihood(mu + v)
         _check_start(ll, chains=True)

@@ -29,26 +29,86 @@ def _uses_mixing(dist: Any) -> bool:
     return not dist.mixing.is_degenerate
 
 
-def mixing_gauss_rule(dist: Any, num_nodes: int = 16) -> Optional[Tuple[Tensor, Tensor]]:
+def _event_trailing(dist: Any) -> Tuple[int, ...]:
+    """Singleton dimensions to append to the batch shape of the mixing law of `dist` (its event dimensions)."""
+    from ..distributions import MultivariateQExponential
+
+    return (1,) * len(dist.event_shape) if isinstance(dist, MultivariateQExponential) else ()
+
+
+def mixing_gauss_rule(
+    dist: Any, num_nodes: int = 16, dtype: Optional[torch.dtype] = None
+) -> Optional[Tuple[Tensor, Tensor]]:
     r"""
     A Gauss rule for the mixing law of a consistent q-exponential distribution `dist`
     (:class:`~qpytorch.distributions.MultivariateQExponential` or :class:`~qpytorch.distributions.QExponential`).
 
+    :param dtype: The precision of the rule (default: that of `dist.mean`; it is computed in double precision and
+        rounded to it). Half-precision marginals are better computed with a rule in single precision, whose range
+        holds the nodes.
     :return: `None` if the mixing law is degenerate (:math:`\xi\equiv1`, the Gaussian case); otherwise nodes
         :math:`\xi_j` and weights :math:`w_j` of shape `num_nodes x ...`, where `...` broadcasts against
         `dist.mean` (right-aligned), so that :math:`\mathbb E[h(\xi)]\approx\sum_j w_j h(\xi_j)`.
     """
-    from ..distributions import MultivariateQExponential
-
     if not _uses_mixing(dist):
         return None
     xi, log_w = dist.mixing.gauss_rule(num_nodes)  # mixing batch_shape x J
     xi, w = xi.movedim(-1, 0), log_w.exp().movedim(-1, 0)
-    if isinstance(dist, MultivariateQExponential):  # the tilt is per batch: append the event dimensions
-        trailing = (1,) * len(dist.event_shape)
-        xi, w = xi.reshape(*xi.shape, *trailing), w.reshape(*w.shape, *trailing)
-    dtype = dist.mean.dtype
+    trailing = _event_trailing(dist)  # the tilt is per batch: append the event dimensions
+    xi, w = xi.reshape(*xi.shape, *trailing), w.reshape(*w.shape, *trailing)
+    dtype = dist.mean.dtype if dtype is None else dtype
     return xi.to(dtype), w.to(dtype)
+
+
+def _mixing_grid(dist: Any) -> Tuple[Tensor, Tensor]:
+    r"""
+    The quadrature on which the mixing law of a consistent q-exponential `dist` is computed (a fine grid, about 200
+    nodes over the range of :math:`\log\xi` where its density is above about :math:`e^{-60}` of its peak): nodes
+    :math:`s_j=\log\xi_j` (increasing, without gradient) and normalized log weights (differentiable in the power and
+    the tilt), in double precision, of shape `... x J`, where `...` broadcasts against `dist.mean` (right-aligned). The
+    dimensions along which one law is shared have size 1.
+    """
+    quad = dist.mixing.quadrature
+    nodes, log_integrand, log_z = quad.nodes, quad.log_integrand, quad._log_Z
+    for d in range(nodes.dim() - 1):  # a law expanded over a batch (views of one quadrature): keep one copy
+        if nodes.shape[d] > 1 and nodes.stride(d) == 0 and log_integrand.stride(d) == 0:
+            nodes, log_integrand = nodes.narrow(d, 0, 1), log_integrand.narrow(d, 0, 1)
+            log_z = log_z.narrow(d, 0, 1)
+    log_w = log_integrand - log_z.unsqueeze(-1)
+    trailing = _event_trailing(dist)
+    shape = nodes.shape[:-1] + trailing + nodes.shape[-1:]
+    return nodes.detach().reshape(shape), log_w.reshape(shape)
+
+
+def _gauss_rule_on_grid(x: Tensor, log_w: Tensor, num_nodes: int) -> Tuple[Tensor, Tensor]:
+    r"""
+    The `num_nodes`-point Gauss rule (nodes, normalized log weights) for the discrete measure with log weights `log_w`
+    at the points `x` (`... x J`), in the variable :math:`x`, by the Stieltjes procedure (differentiable in the
+    weights).
+    """
+    w = torch.exp(log_w - log_w.logsumexp(-1, keepdim=True))
+    center = (w * x).sum(-1, keepdim=True)
+    scale = torch.sqrt((w * (x - center).square()).sum(-1, keepdim=True)).clamp_min(1e-300)
+    xs = (x - center) / scale
+    q_prev, q_cur = torch.zeros_like(xs), torch.ones_like(xs)
+    b_prev = torch.zeros_like(xs[..., 0])
+    alphas, betas = [], []
+    n = min(num_nodes, x.shape[-1] - 1)
+    for k in range(n):
+        a_k = (w * xs * q_cur.square()).sum(-1)
+        r = (xs - a_k.unsqueeze(-1)) * q_cur - b_prev.unsqueeze(-1) * q_prev
+        b_k = torch.sqrt((w * r.square()).sum(-1)).clamp_min(1e-150)
+        alphas.append(a_k)
+        if k < n - 1:
+            betas.append(b_k)
+        q_prev, q_cur, b_prev = q_cur, r / b_k.unsqueeze(-1), b_k
+    jacobi = torch.diag_embed(torch.stack(alphas, -1))
+    if betas:
+        off = torch.stack(betas, -1)
+        jacobi = jacobi + torch.diag_embed(off, offset=1) + torch.diag_embed(off, offset=-1)
+    evals, evecs = torch.linalg.eigh(jacobi)
+    log_g = 2.0 * torch.log(evecs[..., 0, :].abs().clamp_min(1e-300))
+    return center + scale * evals, log_g - log_g.logsumexp(-1, keepdim=True)
 
 
 def _left_pad(x: Tensor, num_dims: int) -> Tensor:
@@ -78,13 +138,23 @@ class QExponentialQuadrature1D(GaussHermiteQuadrature1D):
         super().__init__(num_locs)
         self.num_mixing_nodes = num_mixing_nodes
 
-    def forward(self, func: Callable[[Tensor], Tensor], dists: Any) -> Tensor:
+    def forward(self, func: Callable[[Tensor], Tensor], dists: Any, num_dims: Optional[int] = None) -> Tensor:
+        r"""
+        :math:`\mathbb E[\text{func}(f)]` for the marginals `dists`. `num_dims`: the number of dimensions of the result
+        (at least that of the marginals; more where `func` broadcasts them against observations with leading batch
+        dimensions), so that the quadrature dimensions stay ahead of them.
+        """
         rule = mixing_gauss_rule(dists, self.num_mixing_nodes)
-        if rule is None:
-            return super().forward(func, dists)
-        xi, w = rule
         means, variances = dists.mean, dists.variance
-        num_dims = max(means.dim(), xi.dim() - 1)
+        if rule is None:
+            if num_dims is None or num_dims <= means.dim():
+                return super().forward(func, dists)
+            locations = self.locations.to(means).reshape(-1, *([1] * num_dims))  # K x 1 ... (Gauss-Hermite)
+            values = func(torch.sqrt(2.0 * variances) * locations + means)
+            weights = self.weights.to(values).reshape(-1, *([1] * (values.dim() - 1)))
+            return (values * weights).sum(0) / math.sqrt(math.pi)
+        xi, w = rule
+        num_dims = max(means.dim(), xi.dim() - 1, num_dims or 0)
         xi, w = _left_pad(xi, num_dims).unsqueeze(0), _left_pad(w, num_dims).unsqueeze(0)  # 1 x J x ...
         locations = self.locations.to(means).reshape(-1, 1, *([1] * num_dims))  # K x 1 x ...
         shifted_locs = torch.sqrt(2.0 * variances / xi) * locations + means
@@ -93,7 +163,9 @@ class QExponentialQuadrature1D(GaussHermiteQuadrature1D):
         w = w.reshape(*w.shape, *([1] * (values.dim() - w.dim())))
         return (values * weights * w).sum((0, 1)) / math.sqrt(math.pi)
 
-    def log_forward(self, log_func: Callable[[Tensor], Tensor], dists: Any, adaptive: bool = True) -> Tensor:
+    def log_forward(
+        self, log_func: Callable[[Tensor], Tensor], dists: Any, adaptive: bool = True, num_dims: Optional[int] = None
+    ) -> Tensor:
         r"""
         :math:`\log\mathbb E[e^{\text{log\_func}(f)}]` for the marginals `dists` (Gaussian or consistent
         q-exponential), accumulated in the log domain (no underflow where :math:`e^{\text{log\_func}}` is tiny), with
@@ -104,7 +176,8 @@ class QExponentialQuadrature1D(GaussHermiteQuadrature1D):
         integrand, with the Laplace scale (adaptive Gauss-Hermite quadrature; the nodes are placed without gradient,
         the gradient flows through the log density of the marginal at the nodes and through `log_func`). The other
         entries keep the plain rule. The mode is found with derivatives of `log_func` by autograd, or by central
-        differences in inference mode (where autograd is not available).
+        differences in inference mode (where autograd is not available), in double precision where `log_func` accepts
+        it. `num_dims`: as in :meth:`forward`.
         """
         rule = mixing_gauss_rule(dists, self.num_mixing_nodes)
         means, variances = dists.mean, dists.variance
@@ -114,7 +187,7 @@ class QExponentialQuadrature1D(GaussHermiteQuadrature1D):
         else:
             xi, w = rule
             log_w = w.clamp_min(1e-300).log()
-        num_dims = max(means.dim(), xi.dim() - 1)
+        num_dims = max(means.dim(), xi.dim() - 1, num_dims or 0)
         xi, log_w = _left_pad(xi, num_dims).unsqueeze(0), _left_pad(log_w, num_dims).unsqueeze(0)  # 1 x J x ...
         x = self.locations.to(means).reshape(-1, 1, *([1] * num_dims))  # K x 1 x ...
         log_h = self.weights.to(means).log().reshape(x.shape) - 0.5 * math.log(math.pi)
@@ -145,6 +218,13 @@ class QExponentialQuadrature1D(GaussHermiteQuadrature1D):
         entries `poor` (the only ones used).
         """
         inference = torch.is_inference_mode_enabled()
+        if inference:  # differences in double precision where log_func accepts it (not lost to rounding)
+            try:
+                with torch.no_grad():
+                    probe = log_func(values.new_zeros(values.shape[1:], dtype=torch.float64))
+                wide = probe.dtype == torch.float64
+            except (RuntimeError, TypeError, ValueError):
+                wide = False
         with torch.no_grad():
             m, s = means.detach().unsqueeze(0), sd.detach()  # 1 x J x ...
             prior = values.detach() - 0.5 * ((x * math.sqrt(2.0)) ** 2)
@@ -154,10 +234,12 @@ class QExponentialQuadrature1D(GaussHermiteQuadrature1D):
             curv = -1.0 / s.square()
             tol = max(1e-10, 32.0 * torch.finfo(f.dtype).eps)
             for _ in range(steps):
-                if inference:  # central differences at a step of 1e-3 of the current scale
-                    d = 1e-3 * (-curv).rsqrt()
-                    lower, centre, upper = log_func(f - d), log_func(f), log_func(f + d)
-                    g, h = (upper - lower) / (2.0 * d), (upper - 2.0 * centre + lower) / d.square()
+                if inference:  # central differences at a step of 1e-3 of the current scale (in double precision)
+                    fw = f.to(torch.float64) if wide else f
+                    d = 1e-3 * (-curv).to(fw.dtype).rsqrt()
+                    lower, centre, upper = log_func(fw - d), log_func(fw), log_func(fw + d)
+                    g = ((upper - lower) / (2.0 * d)).to(f.dtype)
+                    h = ((upper - 2.0 * centre + lower) / d.square()).to(f.dtype)
                 else:
                     with torch.enable_grad():
                         v = f.clone().requires_grad_(True)

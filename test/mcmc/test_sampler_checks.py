@@ -109,6 +109,53 @@ class TestPcnStepSize(BaseTestCase, unittest.TestCase):
                     m.wn_pcn(5, 0, 1, num_chains=2, **kwargs)
 
 
+class TestPcnStart(BaseTestCase, unittest.TestCase):
+    """The starting states of the white-noise pCN chains: given, or the identity warp of the two-layer model."""
+
+    seed = 0
+
+    def test_identity_warp(self):
+        # the identity start is a prior draw with z1 and w1 set to 0 (then the chains run on the same random stream)
+        y = torch.sin(6 * torch.linspace(0, 1, 10, dtype=torch.float64))
+        for power, likelihood in ((1.0, _gaussian(10)), (1.0, _poisson()), (2.0, _gaussian(10))):
+            targets = y if likelihood.__class__.__name__ != "PoissonLikelihood" else torch.round(y.exp())
+            model = _deep(targets, likelihood, None, power=power)
+            n, m = model.n, targets.numel()
+            dim = n + m + (2 if power < 2 else 0)
+            a = model.wn_pcn(30, 10, 1, torch.Generator().manual_seed(7), num_chains=3, start="identity")
+            g = torch.Generator().manual_seed(7)
+            state = torch.randn(3, dim, dtype=torch.float64, generator=g)
+            state[:, :n] = 0.0
+            if power < 2:
+                state[:, n + m] = 0.0
+            b = model.wn_pcn(30, 10, 1, g, num_chains=3, init=state)
+            self.assertTrue(torch.equal(a["u"], b["u"]) and torch.equal(a["h"], b["h"]))
+            self.assertTrue(torch.equal(a["inv_xi1"], b["inv_xi1"]))
+            # with a step size of 1e-300 the chains stay at the start: the identity warp, xi1 at its median
+            stay = model.wn_pcn(3, 0, 1, num_chains=2, beta=1e-300, start="identity")
+            self.assertAllClose(stay["h"], model.t.expand_as(stay["h"]), rtol=0, atol=1e-12)
+            if power < 2:
+                median = qpytorch.distributions.QExponentialMixing(torch.tensor(power)).icdf(torch.tensor(0.5))
+                self.assertAllClose(stay["inv_xi1"], torch.full((2, 3), 1.0 / float(median), dtype=torch.float64))
+
+    def test_given_start(self):
+        model = LatentQEP(_covariance(5), 0.2, 1.0, torch.ones(5), _gaussian(5))
+        g = torch.Generator().manual_seed(3)
+        x0 = torch.randn(4, 6, dtype=torch.float64, generator=g)
+        a = model.wn_pcn(40, 10, 1, torch.Generator().manual_seed(3), num_chains=4)
+        b = model.wn_pcn(40, 10, 1, g, num_chains=4, init=x0)
+        self.assertTrue(torch.equal(a["u"], b["u"]) and torch.equal(a["inv_xi"], b["inv_xi"]))
+        one = model.wn_pcn(5, 0, 1, num_chains=3, init=torch.zeros(6))  # one state for all chains
+        self.assertEqual(one["u"].shape, torch.Size([3, 5, 5]))
+        for bad in (torch.zeros(5), torch.zeros(2, 6), torch.full((6,), NAN)):
+            with self.assertRaises(ValueError):
+                model.wn_pcn(5, num_chains=3, init=bad)
+        deep = _deep(torch.ones(10), _gaussian(10), None)
+        for kwargs in (dict(start="median"), dict(start="identity", init=torch.zeros(22)), dict(init=torch.zeros(21))):
+            with self.assertRaises(ValueError):
+                deep.wn_pcn(5, num_chains=2, **kwargs)
+
+
 class TestTargets(BaseTestCase, unittest.TestCase):
     """Missing targets are left out; invalid targets and non-finite log-likelihoods raise (issue 3)."""
 

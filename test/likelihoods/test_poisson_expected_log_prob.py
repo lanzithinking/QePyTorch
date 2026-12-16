@@ -13,8 +13,8 @@ from linear_operator.operators import DiagLinearOperator
 from qpytorch.distributions import MultivariateNormal, MultivariateQExponential
 from qpytorch.likelihoods import PoissonLikelihood
 from qpytorch.likelihoods.likelihood import _OneDimensionalLikelihood
+from qpytorch.likelihoods.poisson_likelihood import _expected_terms
 from qpytorch.test import BaseTestCase
-from qpytorch.utils.quadrature import mixing_gauss_rule
 
 
 def _reference(y, m, v, cap):
@@ -74,15 +74,16 @@ class TestValues(BaseTestCase, unittest.TestCase):
                 self.assertLess(abs(out - ref), rtol * scale, msg=f"{dtype} y={y} m={m} v={v} cap={cap}")
 
     def test_qexponential(self):
-        # the Gauss rule over the mixing variable of the Gaussian integrals, given it, in closed form
+        # the quadrature of the mixing law of the Gaussian integrals given the mixing variable, in closed form (checked
+        # against the trapezoid rule in test_gaussian; see also test_poisson_follow_up_review)
         for q in (0.5, 1.0, 1.5):
             for y, m, v in ((0.0, 0.0, 0.1), (3.0, 1.0, 0.5), (400.0, 6.0, 0.01)):
                 dist = _qexp([m], [v], q)[0]
-                xi, w = mixing_gauss_rule(dist, 16)
-                ref = sum(
-                    float(wj) * (_reference(y, m, v / float(x), 60.0) + math.lgamma(y + 1))
-                    for x, wj in zip(xi.reshape(-1), w.reshape(-1))
-                ) - math.lgamma(y + 1)
+                quad = dist.mixing.quadrature
+                xi, w = quad.nodes.reshape(-1).exp(), quad.log_weights().reshape(-1).exp()
+                full = torch.ones_like(xi)
+                terms = _expected_terms(y * full, m * full, v / xi, 60.0, None, near=True)
+                ref = float((w * terms).sum()) - math.lgamma(y + 1)
                 out = float(
                     PoissonLikelihood(link="exp").expected_log_prob(torch.tensor([y], dtype=torch.float64), dist)
                 )

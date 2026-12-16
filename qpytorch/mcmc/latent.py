@@ -158,6 +158,27 @@ def _check_start(ll: Union[Tensor, float], chains: bool = False) -> None:
         )
 
 
+def _initial_state(
+    init: Optional[Tensor], num_chains: int, dim: int, dtype, device, generator: Optional[torch.Generator]
+) -> Tensor:
+    """
+    The starting states of `num_chains` chains of pCN on white noise of dimension `dim`: `init` (`num_chains x dim`,
+    or `dim` for all chains), or draws of the prior (standard normal) if it is `None`.
+    """
+    if init is None:
+        return torch.randn(num_chains, dim, dtype=dtype, device=device, generator=generator)
+    init = torch.as_tensor(init).detach().to(dtype=dtype, device=device)
+    if init.shape == (dim,):
+        init = init.expand(num_chains, dim)
+    if init.shape != (num_chains, dim):
+        raise ValueError(
+            f"The starting state must have shape ({num_chains}, {dim}) or ({dim},), got {tuple(init.shape)}."
+        )
+    if not bool(torch.isfinite(init).all()):
+        raise ValueError("The starting state must be finite.")
+    return init.clone()
+
+
 def _likelihood_function(likelihood, targets: Optional[Tensor]) -> Callable[[Tensor], Tensor]:
     r"""The log-likelihood of :math:`\mathbf f` (`... x m`) as a function, for a (non-Gaussian) likelihood."""
     y = targets
@@ -516,6 +537,7 @@ class LatentQEP:
         num_chains: int = 10,
         beta: float = 0.05,
         target: float = 0.25,
+        init: Optional[Tensor] = None,
     ) -> Dict[str, Union[Tensor, float]]:
         r"""
         Preconditioned Crank-Nicolson on the white noise :math:`(\mathbf x,w)\sim\mathcal N(\mathbf 0,\mathbf I_{n+1})`
@@ -532,6 +554,8 @@ class LatentQEP:
         :param num_chains: Number of chains.
         :param beta: Initial step size.
         :param target: Target acceptance rate.
+        :param init: The starting states of the chains: the white noise :math:`(\mathbf x,w)` (`num_chains x (n+1)`,
+            or `n+1` for all chains; :math:`\mathbf x` only, `n`, for :math:`q=2`). Default: draws of the prior.
         :return: dict with the kept draws `u` (`num_chains x S x n`) and `inv_xi` (`num_chains x S`), `time`
             (seconds), `acceptance` (the mean acceptance rate after the burn-in) and `beta` (the final step size).
         """
@@ -558,7 +582,7 @@ class LatentQEP:
             return self._log_likelihood(torch.addcmul(self.Hmu, g, h))
 
         dim = n + 1 if mixing else n
-        x = torch.randn(C, dim, dtype=dt, device=dev, generator=generator)
+        x = _initial_state(init, C, dim, dt, dev, generator)
         s = log_xi(x[:, n]) if mixing else torch.zeros(C, dtype=dt, device=dev)
         ll = log_lik(x, s)
         _check_start(ll, chains=True)
