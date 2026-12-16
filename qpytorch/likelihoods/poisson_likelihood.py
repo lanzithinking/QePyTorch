@@ -258,6 +258,102 @@ def _log_link_marginal(observations: Tensor, function_dist: Any, max_log_rate: f
     return entries.logsumexp(0)
 
 
+def _expected_terms(
+    y: Tensor, means: Tensor, var: Tensor, cap: float, counts: Optional[Tuple[Tensor, ...]], near: Optional[bool] = None
+) -> Tensor:
+    r"""
+    :math:`y\,\mathbb E[\min(f,c)]-\mathbb E[e^{\min(f,c)}]` for :math:`f\sim\mathcal N(m,s^2)` (`means`, variances
+    `var`), or :math:`-y\,\mathbb E[e^t-1-t]` with :math:`t=\min(f,c)-\log y` given the count terms `counts` of
+    :func:`_count_terms` (large counts); see :func:`_log_link_expected_log_prob`. `near`: whether the cap can matter
+    (`None`: decide here; `False`: it does not, for none of the entries).
+    """
+    # zero variance (f = m, rare): min(m, c), and s = 1 for the formulas (no division by 0 in their derivatives)
+    point = var <= 0
+    point = point if bool(point.any()) else None
+    s = (var if point is None else torch.where(point, torch.ones_like(var), var)).sqrt()
+    alpha = (cap - means) / s
+    # the cap is too far to matter (P(f > c) and the other corrections below e^-40) unless alpha - s < 9
+    near = bool(((alpha - s) < 9.0).any()) if near is None else near
+    if near:
+        upper = torch.special.ndtr(-alpha)  # P(f > c)
+        pdf = torch.exp(-0.5 * alpha.square()) / math.sqrt(2.0 * math.pi)
+        # log E[e^{f - m}; f < c] = s^2 / 2 + log Phi(alpha - s); for alpha < s, with Phi(-z) = erfcx(z / sqrt 2)
+        # e^{-z^2 / 2} / 2: alpha (s - alpha / 2) + log(erfcx((s - alpha) / sqrt 2) / 2), without the cancellation
+        # of s^2 / 2 (wide f); the arguments of log_ndtr are kept above -1e3, where its derivative in torch is finite
+        # (and the terms are 0 or unused)
+        z = (s - alpha).clamp_min(0.0)
+        log_mass = torch.where(
+            alpha < s,
+            alpha * (s - 0.5 * alpha) + torch.log(0.5 * torch.special.erfcx(z / math.sqrt(2.0))),
+            0.5 * s.square() + torch.special.log_ndtr((alpha - s).clamp_min(-1e3)),
+        )
+        capped = torch.exp(cap + torch.special.log_ndtr((-alpha).clamp_min(-1e3)))  # e^c P(f > c)
+    else:  # E[min(f, c)] = m and E[e^min(f, c)] = e^{m + s^2 / 2}
+        log_mass = 0.5 * var
+    e_rate = torch.exp(means + log_mass) + capped if near else torch.exp(means + log_mass)
+    if point is not None:
+        e_rate = torch.where(point, means.clamp_max(cap).exp(), e_rate)
+    if counts is not None:
+        hi, lo = counts[:2]
+        delta = (means - hi) - lo  # m - log y
+        # E[e^t] - 1 - E[t]: e^{delta + log_mass} - 1 - delta below the cap, of order (delta + log_mass)^2 for small
+        # delta + log_mass
+        excess = torch.expm1(delta + log_mass) - delta
+        if near:
+            excess = excess + (means - cap) * upper + s * pdf + capped * torch.exp(-hi - lo)
+        if point is not None:
+            t = (means.clamp_max(cap) - hi) - lo
+            excess = torch.where(point, torch.expm1(t) - t, excess)
+        return torch.where(y == 0, -e_rate, -y * excess)
+    e_min = means * torch.special.ndtr(alpha) - s * pdf + cap * upper if near else means
+    if point is not None:
+        e_min = torch.where(point, means.clamp_max(cap), e_min)
+    return (y * e_min).masked_fill(y == 0, 0.0) - e_rate
+
+
+def _log_link_expected_log_prob(observations: Tensor, function_dist: Any, max_log_rate: float, num_mixing_nodes: int):
+    r"""
+    :math:`\mathbb E_f[\log\mathrm{Poisson}(y;e^{\min(f,c)})]=y\,\mathbb E[\min(f,c)]-\mathbb E[e^{\min(f,c)}]-\log y!`
+    for each observation, in closed form: for :math:`f\sim\mathcal N(m,s^2)` and :math:`\alpha=(c-m)/s`,
+
+    .. math::
+        \mathbb E[\min(f,c)]=m\Phi(\alpha)-s\varphi(\alpha)+c\,\Phi(-\alpha),\qquad
+        \mathbb E[e^{\min(f,c)}]=e^{m+s^2/2}\Phi(\alpha-s)+e^c\Phi(-\alpha),
+
+    and for a consistent q-exponential :math:`f` the Gauss rule over its mixing variable (variances :math:`s^2/\xi_j`,
+    :func:`~qpytorch.utils.quadrature.mixing_gauss_rule`). For large counts (see `_LARGE_COUNT`) the same in the form
+    :math:`-y\,\mathbb E[e^t-1-t]-C(y)`, :math:`t=\min(f,c)-\log y` (:func:`_count_terms`), without cancellation.
+    """
+    means, variances = function_dist.mean, function_dist.variance
+    dtype = means.dtype if means.dtype in (torch.float32, torch.float64) else torch.float32
+    means, variances = means.to(dtype), variances.to(dtype)
+    y = torch.as_tensor(observations, dtype=dtype, device=means.device)
+    if torch.distributions.Distribution._validate_args and not bool(((y >= 0) & (y == y.floor())).all()):
+        raise ValueError("The observations of a Poisson likelihood must be non-negative integers (counts).")
+    cap = min(max_log_rate, math.log(torch.finfo(dtype).max) - 1.0)
+    counts = _count_terms(y) if _large_counts(y) else None
+    log_factorial = (y + 1).lgamma() if counts is None else counts[2]
+    rule = mixing_gauss_rule(function_dist, num_mixing_nodes)
+    if rule is None:
+        return _expected_terms(y, means, variances, cap, counts) - log_factorial
+    xi, w = rule
+    num_dims = max(means.dim(), xi.dim() - 1)
+    xi, w = _left_pad(xi, num_dims), _left_pad(w, num_dims)  # J x ...
+    var = variances / xi
+    # the mixing nodes (small xi: wide f) where the cap can matter get the full formula, the others the plain one
+    with torch.no_grad():
+        s = var.clamp_min(0.0).sqrt()
+        near = (((cap - means) / s - s < 9.0) | (var <= 0)).reshape(var.shape[0], -1).any(-1)
+        rows, others = near.nonzero().squeeze(-1), (~near).nonzero().squeeze(-1)
+    if not rows.numel() or not others.numel():
+        terms = _expected_terms(y, means, var, cap, counts, near=None if rows.numel() else False)
+    else:
+        terms = torch.zeros(torch.broadcast_shapes(var.shape, means.shape, y.shape), dtype=dtype, device=means.device)
+        terms = terms.index_put((others,), _expected_terms(y, means, var[others], cap, counts, near=False))
+        terms = terms.index_put((rows,), _expected_terms(y, means, var[rows], cap, counts))
+    return (w * terms).sum(0) - log_factorial
+
+
 class PoissonLikelihood(_OneDimensionalLikelihood):
     r"""
     A Poisson likelihood for regressing over count data.
@@ -285,7 +381,8 @@ class PoissonLikelihood(_OneDimensionalLikelihood):
         p(y \mid f) = \text{Poisson}(\lambda)
 
     The expectations over a consistent q-exponential :math:`f` use a Gauss rule over its mixing variable and the
-    Gauss-Hermite rule given it (:class:`~qpytorch.utils.quadrature.QExponentialQuadrature1D`).
+    Gauss-Hermite rule given it (:class:`~qpytorch.utils.quadrature.QExponentialQuadrature1D`); with the log link the
+    expected log likelihood given it is in closed form.
     This likelihood does not have learnable parameters.
 
     :param link: `'softplus'` (default) or `'exp'` (the log link).
@@ -308,6 +405,19 @@ class PoissonLikelihood(_OneDimensionalLikelihood):
             return _LogRatePoisson(function_samples, self.max_log_rate)
         rates = torch.nn.functional.softplus(function_samples)
         return base_distributions.Poisson(rates)
+
+    def expected_log_prob(self, observations: Tensor, function_dist: Any, *args: Any, **kwargs: Any) -> Tensor:
+        r"""
+        :math:`\mathbb E_f[\log p(y\mid f)]` for each observation (used by
+        :obj:`~qpytorch.mlls.VariationalELBO`). With the log link it is in closed form (truncated-normal moments of
+        :math:`\min(f,f_{\max})` given the mixing variable), exact where the Gauss-Hermite rule is approximate (wide
+        marginals, the cap).
+        """
+        if self.link != "exp":
+            return super().expected_log_prob(observations, function_dist, *args, **kwargs)
+        return _log_link_expected_log_prob(
+            observations, function_dist, self.max_log_rate, self.quadrature.num_mixing_nodes
+        )
 
     def log_marginal(self, observations: Tensor, function_dist: Any, *args: Any, **kwargs: Any) -> Tensor:
         r"""
