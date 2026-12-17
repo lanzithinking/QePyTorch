@@ -633,8 +633,11 @@ class _TiltedQuadrature:
 
     def __init__(self, power: Tensor, nu: Tensor, rho: Tensor):
         q = power.to(_DTYPE)
-        nu = nu.to(_DTYPE)
-        rho = rho.to(_DTYPE)
+        # nu and rho on one device: that of rho, unless it is the CPU (e.g. a number nu, made a CPU tensor, with rho
+        # on a GPU, or the other way round)
+        device = rho.device if rho.device.type != "cpu" else nu.device
+        nu = nu.to(device=device, dtype=_DTYPE)
+        rho = rho.to(device=device, dtype=_DTYPE)
         batch_shape = torch.broadcast_shapes(nu.shape, rho.shape)
         nu_f = nu.expand(batch_shape).reshape(-1)
         rho_f = rho.expand(batch_shape).reshape(-1)
