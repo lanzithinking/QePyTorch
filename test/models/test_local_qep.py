@@ -86,6 +86,47 @@ class TestLocalQEPLinearModel(BaseTestCase, unittest.TestCase):
         self.assertIsNone(model.gibbs(1.0, num_samples=5, burn=0, on_sample=kept.append))
         self.assertEqual(len(kept), 5)
 
+    def test_gibbs_generator(self):
+        groups = [j // 4 for j in range(self.L)]
+        for power in (1.0, 2.0):
+            model = LocalQEPLinearModel.from_data(
+                self.H, self.y, groups, power=power, variances=self.d, noise=self.noise
+            )
+            a = model.gibbs(1.0, num_samples=20, burn=5, generator=torch.Generator().manual_seed(3))
+            b = model.gibbs(1.0, num_samples=20, burn=5, generator=torch.Generator().manual_seed(3))
+            c = model.gibbs(1.0, num_samples=20, burn=5, generator=torch.Generator().manual_seed(4))
+            self.assertTrue(torch.equal(a, b))
+            self.assertFalse(torch.equal(a, c))
+
+    def test_gibbs_gaussian_exact_draws(self):
+        # q = 2: independent exact draws from the Gaussian posterior, the law of vb_samples
+        groups = [j // 4 for j in range(self.L)]
+        model = LocalQEPLinearModel.from_data(self.H, self.y, groups, power=2.0, variances=self.d, noise=self.noise)
+        res = model.vb(0.7)
+        draws = model.gibbs(0.7, num_samples=20000, burn=10**9, thin=10**9)  # burn and thin have no effect
+        self.assertEqual(draws.shape, torch.Size([20000, self.L]))
+        ref = model.vb_samples(res, 20000, generator=torch.Generator().manual_seed(1))
+        sd = ref.std(0)
+        self.assertLess(float(((draws.mean(0) - res["w"]) / sd).abs().max()), 0.05)
+        self.assertAllClose(draws.std(0), sd, rtol=0.05, atol=0.0)
+        kept = []
+        self.assertIsNone(model.gibbs(0.7, num_samples=70, on_sample=kept.append))
+        self.assertEqual(len(kept), 70)
+        self.assertEqual(kept[0].shape, torch.Size([self.L]))
+
+    def test_vb_starting_weights(self):
+        groups = [j // 4 for j in range(self.L)]
+        model = LocalQEPLinearModel.from_data(self.H, self.y, groups, power=1.0, variances=self.d, noise=self.noise)
+        a = model.vb(1.0, max_iter=50)
+        b = model.vb(1.0, max_iter=50, Exi=torch.ones(6, dtype=torch.float64))
+        self.assertEqual(a["elbo_trace"].tolist(), b["elbo_trace"].tolist())
+        self.assertTrue(torch.equal(a["m"], b["m"]))
+        # one step from the weights of a result continues it
+        one = model.vb(1.0, max_iter=1, Exi=a["Exi"])
+        self.assertGreaterEqual(one["elbo"], a["elbo"] - 1e-6)
+        with self.assertRaises(ValueError):
+            model.vb(1.0, Exi=torch.ones(5, dtype=torch.float64))
+
 
 if __name__ == "__main__":
     unittest.main()

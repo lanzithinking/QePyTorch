@@ -181,10 +181,12 @@ class LocalQEPLinearModel:
         max_iter: int = 200,
         tol: float = 1e-3,
         verbose: bool = False,
+        Exi: Optional[Tensor] = None,
     ) -> dict:
         r"""
         Mean-field VB at the prior scale `s` and the noise variance `noise`, or variational EM over them from these
-        values (`learn=True`; the noise variance of the model, if it was given, stays fixed). The ELBO
+        values (`learn=True`; the noise variance of the model, if it was given, stays fixed), starting from
+        :math:`\mathbb E_q\xi_g` = `Exi` (`G`; default: ones), e.g. the `Exi` of an earlier result. The ELBO
 
         .. math::
 
@@ -211,9 +213,16 @@ class LocalQEPLinearModel:
             raise ValueError("Give the noise variance (or learn it with learn=True).")
         s = float(s)
         L = self.L
-        Exi = torch.ones(self.G, dtype=self.dtype, device=self.device)
+        if Exi is None:
+            Exi = torch.ones(self.G, dtype=self.dtype, device=self.device)
+        else:
+            Exi = torch.as_tensor(Exi, dtype=self.dtype, device=self.device)
+            if Exi.shape != (self.G,):
+                raise ValueError(f"Exi must have one entry per group ({self.G}), got shape {tuple(Exi.shape)}.")
         trace, elbo_prev, t0 = [], -math.inf, time.time()
+        state = R = None
         for it in range(max_iter):
+            state = R = None  # the factor of the previous iterate is not needed: free it before the next one
             prior = self.prior(s)
             prec = prior.expand_groups(Exi) / s
             R = self._chol(prec, s2)
@@ -292,26 +301,30 @@ class LocalQEPLinearModel:
         u0: Optional[Tensor] = None,
         on_sample: Optional[Callable[[Tensor], None]] = None,
         verbose: bool = False,
+        generator: Optional[torch.Generator] = None,
     ) -> Optional[Tensor]:
         r"""
         Gibbs sampler of :math:`(\mathbf u,\boldsymbol\xi)`: :math:`\xi_g\mid\mathbf u\sim F_q^{(n_g,r_g)}` (inverse CDF
         on QPyTorch's quadrature grid), then :math:`\mathbf u\mid\boldsymbol\xi,\mathbf y` Gaussian. Returns the kept
         draws of the coefficients :math:`\mathbf w` (`num_samples x L`), or passes each to `on_sample` (and returns
-        None) to save memory.
+        None) to save memory. All random numbers come from `generator` (default: the global one).
+
+        For :math:`q=2` the posterior of :math:`\mathbf u` is Gaussian: the draws are `num_samples` independent exact
+        draws from it (one Cholesky factor), and `burn`, `thin` and `u0` have no effect.
         """
         s2 = self._noise(noise)
         prior = self.prior(s)
+        t0 = time.time()
+        if prior.is_gaussian:
+            return self._gaussian_draws(prior, s, s2, num_samples, on_sample, verbose, generator, t0)
         u = self.map(s, s2, max_iter=20)["u"] if u0 is None else u0.clone()
-        kept, t0 = [], time.time()
+        kept = []
         n_iter = burn + num_samples * thin
         sizes = self.sizes.to(self.dtype)
         for it in range(n_iter):
-            if prior.is_gaussian:
-                xi = torch.ones(self.G, dtype=self.dtype, device=self.device)
-            else:
-                xi = QExponentialMixing(self.power, nu=sizes, rho=prior.mahalanobis(u)).sample()
+            xi = QExponentialMixing(self.power, nu=sizes, rho=prior.mahalanobis(u)).sample(generator=generator)
             R = self._chol(prior.expand_groups(xi) / s, s2)
-            eps = torch.randn(self.L, 1, dtype=self.dtype, device=self.device)
+            eps = torch.randn(self.L, 1, generator=generator, dtype=self.dtype, device=self.device)
             mean = torch.cholesky_solve((self.bu / s2)[:, None], R)
             u = (mean + torch.linalg.solve_triangular(R.T, eps, upper=True))[:, 0]
             if it >= burn and (it - burn) % thin == thin - 1:
@@ -323,3 +336,24 @@ class LocalQEPLinearModel:
             if verbose and (it + 1) % max(1, n_iter // 10) == 0:
                 print(f"gibbs {it + 1}/{n_iter} ({time.time() - t0:.1f}s)")  # noqa: T001
         return torch.stack(kept) if on_sample is None else None
+
+    def _gaussian_draws(self, prior, s, s2, num_samples, on_sample, verbose, generator, t0, block: int = 64):
+        r"""Independent exact draws of :math:`\mathbf w` from the Gaussian posterior (:math:`q=2`, :math:`\xi=1`)."""
+        xi = torch.ones(self.G, dtype=self.dtype, device=self.device)
+        R = self._chol(prior.expand_groups(xi) / s, s2)
+        mean = torch.cholesky_solve((self.bu / s2)[:, None], R)
+        kept = []
+        for start in range(0, num_samples, block):
+            num = min(block, num_samples - start)
+            eps = torch.randn(self.L, num, generator=generator, dtype=self.dtype, device=self.device)
+            w = self.coefficients((mean + torch.linalg.solve_triangular(R.T, eps, upper=True)).T)
+            if on_sample is None:
+                kept.append(w)
+            else:
+                for row in w:
+                    on_sample(row)
+        if verbose:
+            print(f"gibbs (q = 2, exact draws) {num_samples} ({time.time() - t0:.1f}s)")  # noqa: T001
+        if on_sample is not None:
+            return None
+        return torch.cat(kept) if kept else torch.empty(0, self.L, dtype=self.dtype, device=self.device)
