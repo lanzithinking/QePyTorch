@@ -27,6 +27,7 @@ from ._variational_strategy import _VariationalStrategy
 from .cholesky_variational_distribution import CholeskyVariationalDistribution
 
 from ..distributions import MultivariateNormal, MultivariateQExponential
+from ..lazy import LazyEvaluatedKernelTensor
 from ..legacy.distributions import MultivariateQExponential as LegacyMultivariateQExponential
 from ..models.exact_prediction_strategies import _prior_kwargs
 from ..models import ApproximateGP, ApproximateQEP
@@ -56,6 +57,44 @@ def _ensure_updated_strategy_flag_set(
             "recommend that you re-save your model.",
             OldVersionWarning,
         )
+
+
+def _kernel_block(covar: LinearOperator, rows: slice, cols: slice) -> LinearOperator:
+    r"""
+    The block `covar[..., rows, cols]` of the joint prior covariance of the inducing points and the inputs. A lazily
+    evaluated kernel is restricted to the inputs of the block directly. (Its `__getitem__` gives the same, but it
+    first indexes the inputs by every batch dimension of the kernel: where the inputs lack them, e.g. for a batch of
+    length scales, this raises and catches an error, which costs about 0.3 ms each time.)
+    """
+    if isinstance(covar, LazyEvaluatedKernelTensor):
+        x1, x2 = covar.x1, covar.x2
+        if covar.kernel.num_outputs_per_input(x1, x2) == 1:
+            return _kernel_on(covar, x1[..., rows, :], x2[..., cols, :])
+    return covar[..., rows, cols]
+
+
+def _kernel_on(covar: LazyEvaluatedKernelTensor, x1: Tensor, x2: Tensor) -> LazyEvaluatedKernelTensor:
+    """The lazily evaluated kernel of `covar` between the inputs `x1` and `x2`."""
+    return type(covar)(x1, x2, kernel=covar.kernel, last_dim_is_batch=covar.last_dim_is_batch, **covar.params)
+
+
+def _without_copies(points: Tensor) -> Tensor:
+    """`points` restricted to one copy along the batch dimensions over which it is expanded (stride 0)."""
+    for dim in range(points.dim() - 2):
+        if points.size(dim) > 1 and points.stride(dim) == 0:
+            points = points.narrow(dim, 0, 1)
+    return points
+
+
+def _covar_root(covar: Optional[LinearOperator]) -> Optional[Tensor]:
+    r"""The root :math:`\mathbf R` of the variational covariance :math:`\mathbf S=\mathbf R\mathbf R^\top` if it is
+    at hand (a Cholesky or root decomposition), else `None`."""
+    if isinstance(covar, CholLinearOperator):
+        root = covar.root.to_dense()
+        return root.mT if covar.upper else root
+    if isinstance(covar, RootLinearOperator):
+        return covar.root.to_dense()
+    return None
 
 
 class ComputePredictiveUpdates(torch.autograd.Function):
@@ -310,7 +349,36 @@ class VariationalStrategy(_VariationalStrategy):
             )
             return predictive_mean_update, DiagLinearOperator(predictive_variance_update)
 
-        # The eval mode uses the same implementation as v1.14.3
+        # In train mode with no more inputs than inducing points (n <= M) and a root R of S (S = R R'): the update is
+        # B' B - A' D A with B = R' A (A = K_ZZ^{-1/2} K_ZX, D the prior covariance of the whitened inducing values),
+        # which takes one product with S fewer than the form below, forward and backward. (For n > M, its dense form
+        # and its products with vectors take more; Cholesky factors, not such products, are used for n up to
+        # max_cholesky_size; and in eval mode, with no backward pass, it saves too little.)
+        num_induc, num_data = induc_data_covar.shape[-2:]
+        root = _covar_root(variational_inducing_covar) if self.training else None
+        if (
+            root is not None
+            and num_data <= num_induc
+            and num_data <= settings.max_cholesky_size.value()
+            and isinstance(prior_covar, DiagLinearOperator)
+            and not settings.trace_mode.on()
+        ):
+            interp_term = chol.solve(induc_data_covar.type(chol.dtype))
+            interp_term = interp_term.type(induc_data_covar.dtype)
+            predictive_mean_update = (interp_term.mT @ inducing_values.unsqueeze(-1)).squeeze(-1)
+
+            prior_scale = prior_covar.diagonal()
+            prior_part = interp_term  # D^{1/2} A
+            if not bool((prior_scale == 1).all()):
+                prior_part = interp_term * prior_scale.sqrt().unsqueeze(-1).type(interp_term.dtype)
+            variational_part = root.type(interp_term.dtype).mT @ interp_term  # B
+            predictive_covar_update = SumLinearOperator(
+                MatmulLinearOperator(variational_part.mT, variational_part),
+                MatmulLinearOperator(prior_part.mT, prior_part.neg()),
+            )
+            return predictive_mean_update, predictive_covar_update
+
+        # Otherwise, as in v1.14.3 (the eval mode in GPyTorch)
         else:
             # NOTE: `torch.linalg.solve_triangular(A, B)` seems to support mixed precision solve when `A` and `B` have
             # different dtypes. `B` is likely cast to the dtype of `A` internally. Thus, there is no need for explicit
@@ -349,9 +417,24 @@ class VariationalStrategy(_VariationalStrategy):
         # Covariance terms
         num_induc = inducing_points.size(-2)
         test_mean = full_output.mean[..., num_induc:]
-        induc_induc_covar = full_covar[..., :num_induc, :num_induc].add_jitter(self.jitter_val)
-        induc_data_covar = full_covar[..., :num_induc, num_induc:].to_dense()
-        data_data_covar = full_covar[..., num_induc:, num_induc:]
+        induc, data = slice(None, num_induc), slice(num_induc, None)
+        induc_induc_covar = None
+        if (
+            isinstance(full_covar, LazyEvaluatedKernelTensor)
+            and full_covar.x1 is full_inputs
+            and full_covar.x2 is full_inputs
+            and full_covar.kernel.num_outputs_per_input(full_inputs, full_inputs) == 1
+        ):
+            # The kernel takes the inputs as they are: K_ZZ (and its Cholesky factor) once for all the copies of the
+            # inducing points, over which they were expanded to the batch shape of x (e.g. a batch of samples)
+            inducing_rows = _without_copies(inducing_points)
+            if inducing_rows.shape != inducing_points.shape:
+                induc_induc_covar = _kernel_on(full_covar, inducing_rows, inducing_rows)
+        if induc_induc_covar is None:
+            induc_induc_covar = _kernel_block(full_covar, induc, induc)
+        induc_induc_covar = induc_induc_covar.add_jitter(self.jitter_val)
+        induc_data_covar = _kernel_block(full_covar, induc, data).to_dense()
+        data_data_covar = _kernel_block(full_covar, data, data)
 
         # Compute interpolation terms
         # K_ZZ^{-1/2} K_ZX

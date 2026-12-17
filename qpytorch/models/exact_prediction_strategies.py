@@ -28,7 +28,7 @@ from ..legacy.distributions import (
     MultitaskMultivariateQExponential as LegacyMultitaskMultivariateQExponential,
     MultivariateQExponential as LegacyMultivariateQExponential,
 )
-from ..lazy import LazyEvaluatedKernelTensor
+from ..lazy import _LazyEvaluatedKernelTensor, LazyEvaluatedKernelTensor
 from gpytorch.utils.memoize import add_to_cache, cached, clear_cache_hook, pop_from_cache
 
 
@@ -1385,7 +1385,7 @@ class SQEPRPredictionStrategy(DefaultPredictionStrategy):
         if isinstance(test_test_covar, LazyEvaluatedKernelTensor) and isinstance(
             test_test_covar.kernel, InducingPointKernel
         ):
-            test_test_covar = LazyEvaluatedKernelTensor(
+            test_test_covar = _LazyEvaluatedKernelTensor(
                 test_test_covar.x1,
                 test_test_covar.x2,
                 test_test_covar.kernel.base_kernel,

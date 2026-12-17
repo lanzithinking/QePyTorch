@@ -32,7 +32,8 @@ from ..models import ApproximateGP, ApproximateQEP, ExactGP, ExactQEP
 from ..lazy import LazyEvaluatedKernelTensor
 from ..models.exact_prediction_strategies import _prior_kwargs, DefaultPredictionStrategy
 from ..module import Module
-from gpytorch.utils.memoize import cached, clear_cache_hook
+from gpytorch.utils.errors import CachingError
+from gpytorch.utils.memoize import cached, clear_cache_hook, get_from_cache
 from . import _VariationalDistribution
 
 
@@ -126,6 +127,11 @@ def _add_cache_hook(tsr: Tensor, pred_strat: DefaultPredictionStrategy) -> Tenso
         functools.update_wrapper(wrapper, clear_cache_hook)
         tsr.grad_fn.register_hook(wrapper)
     return tsr
+
+
+def _same_values(a: Tensor, b: Tensor) -> bool:
+    """`a` holds the values of `b` (perhaps in another shape with as many entries, e.g. a scalar)."""
+    return a.numel() == b.numel() and torch.equal(a, b.reshape(a.shape))
 
 
 class _VariationalStrategy(Module, ABC):
@@ -241,6 +247,22 @@ class _VariationalStrategy(Module, ABC):
             return cls(mean, covar, power=power, **kwargs)
         tilt = getattr(self._variational_distribution, "mixing_tilt", {}) if tilted else {}
         cls = MultitaskMultivariateQExponential if multitask else MultivariateQExponential
+        if tilt and self.training:
+            # q(u) of this call (in train mode, memoized afresh by every call, and used by the KL divergence): its tilt
+            # and its mixing law, so that the quadrature of q(xi) is computed once for both
+            try:
+                variational = get_from_cache(self, "variational_distribution_memo")
+            except CachingError:
+                variational = None
+            if (
+                isinstance(variational, MultivariateQExponential)
+                and variational.power is power
+                and _same_values(variational.nu, tilt["nu"])
+                and _same_values(variational.rho, tilt["rho"])
+            ):
+                res = cls(mean, covar, power=power, nu=variational.nu, rho=variational.rho, **kwargs)
+                res._share_mixing(variational)
+                return res
         return cls(mean, covar, power=power, **tilt, **kwargs)
 
     def forward(

@@ -280,6 +280,7 @@ class LMCVariationalStrategy(_VariationalStrategy):
                 function_dist = MultitaskMultivariateQExponential(
                     mean, covar, **self._shared_mixing_kwargs(latent_dist, latent_dim, tilt_shape)
                 )
+                function_dist._share_mixing(latent_dist)  # (one quadrature of q(xi) per step)
 
         else:
             # Each data point will get a single output corresponding to a single task
@@ -303,5 +304,7 @@ class LMCVariationalStrategy(_VariationalStrategy):
             else:
                 mixing_kwargs = _prior_kwargs(latent_dist)
             function_dist = latent_dist.__class__(mean, covar, **mixing_kwargs)
+            if isinstance(latent_dist, MultivariateQExponential):
+                function_dist._share_mixing(latent_dist)
 
         return function_dist

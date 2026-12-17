@@ -75,10 +75,21 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
     :param bool interleaved: (default=True) If True, covariance matrix is interpreted as block-diagonal w.r.t.
         inter-task covariances for each observation. If False, it is interpreted as block-diagonal
         w.r.t. inter-observation covariance for each task.
+    :param mixing: (default=None) the mixing law (:class:`~qpytorch.distributions.QExponentialMixing`), e.g. the
+        :attr:`mixing` of another distribution, in place of `power`, `nu` and `rho` (see
+        :class:`~qpytorch.distributions.MultivariateQExponential`).
     """
 
     def __init__(
-        self, mean, covariance_matrix, power=torch.tensor(2.0), nu=0.0, rho=0.0, validate_args=False, interleaved=True
+        self,
+        mean,
+        covariance_matrix,
+        power=torch.tensor(2.0),
+        nu=0.0,
+        rho=0.0,
+        validate_args=False,
+        interleaved=True,
+        mixing=None,
     ):
         if not torch.is_tensor(mean) and not isinstance(mean, LinearOperator):
             raise RuntimeError("The mean of a MultitaskMultivariateQExponential must be a Tensor or LinearOperator")
@@ -117,7 +128,13 @@ class MultitaskMultivariateQExponential(MultivariateQExponential):
         else:
             mean_qep = mean.transpose(-1, -2).reshape(*mean.shape[:-2], -1)
         super().__init__(
-            mean=mean_qep, covariance_matrix=covariance_matrix, power=power, nu=nu, rho=rho, validate_args=validate_args
+            mean=mean_qep,
+            covariance_matrix=covariance_matrix,
+            power=power,
+            nu=nu,
+            rho=rho,
+            validate_args=validate_args,
+            mixing=mixing,
         )
 
     @property

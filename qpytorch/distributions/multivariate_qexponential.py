@@ -29,6 +29,17 @@ def _as_tilt(value: Union[Tensor, Number], like: Tensor) -> Tensor:
     return torch.tensor(float(value), dtype=torch.float64, device=like.device)
 
 
+def _same_tensor(a: Tensor, b: Tensor) -> bool:
+    """`a` and `b` are the same tensor, or views of the same memory in the same layout."""
+    return a is b or (
+        a.dtype == b.dtype
+        and a.device == b.device
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.data_ptr() == b.data_ptr()
+    )
+
+
 class MultivariateQExponential(TMultivariateNormal, Distribution):
     r"""
     Constructs a (consistent) multivariate q-exponential random variable :math:`\mathbf u\sim\mathrm{cq\text{-}ED}_N
@@ -72,6 +83,10 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
     :param nu: Tilt :math:`\nu` of the mixing law, a scalar or a tensor of the batch shape. (Default: 0.)
     :param rho: Tilt :math:`\rho\ge0` of the mixing law, a scalar or a tensor of the batch shape. (Default: 0.)
     :param validate_args: If True, validate `mean` and `covariance_matrix` arguments. (Default: False.)
+    :param mixing: The mixing law (:class:`~qpytorch.distributions.QExponentialMixing`), e.g. the :attr:`mixing` of
+        another distribution, in place of `power`, `nu` and `rho`. It is used as it is (with its quadrature, computed
+        once for all the distributions that use it) if its tilt is scalar or has the batch shape of this
+        distribution; otherwise a law with its power and tilt is built. (Default: None.)
 
     :ivar torch.Size base_sample_shape: The shape of a base sample (without
         batching) that is used to generate a single sample.
@@ -92,7 +107,12 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
         nu: Union[Tensor, Number] = 0.0,
         rho: Union[Tensor, Number] = 0.0,
         validate_args: bool = False,
+        mixing: Optional[QExponentialMixing] = None,
     ):
+        if mixing is not None:
+            if not isinstance(mixing, QExponentialMixing):
+                raise TypeError(f"mixing must be a QExponentialMixing, not {type(mixing).__name__}.")
+            power, nu, rho = mixing.power, mixing.nu, mixing.rho
         self._islazy = isinstance(mean, LinearOperator) or isinstance(covariance_matrix, LinearOperator)
         if self._islazy:
             if validate_args:
@@ -116,6 +136,8 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
         self._mixing = None
         self._power = power
         self._set_tilt(nu, rho)
+        if mixing is not None and _same_tensor(self._nu, mixing.nu) and _same_tensor(self._rho, mixing.rho):
+            self._mixing = mixing
 
     # ------------------------------------------------------------------------------------------------ mixing law
     def _set_tilt(self, nu, rho) -> None:
@@ -161,6 +183,15 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
         if self._mixing is None:
             self._mixing = QExponentialMixing(self.power, self.nu, self.rho)
         return self._mixing
+
+    def _share_mixing(self, other: "MultivariateQExponential") -> None:
+        r"""
+        Use the mixing law of `other`, a distribution built from the same power and tilt (the same tensors, or views of
+        them), so that the quadrature of the mixing law is computed once for both (e.g. a variational distribution
+        :math:`q(\mathbf u)` and its predictive distribution). Nothing changes if they differ.
+        """
+        if self.power is other.power and _same_tensor(self.nu, other.nu) and _same_tensor(self.rho, other.rho):
+            self._mixing = other.mixing
 
     @property
     def is_gaussian(self) -> bool:

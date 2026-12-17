@@ -18,7 +18,7 @@ from torch.nn import ModuleList
 from .. import settings
 from ..constraints import Interval, Positive
 from ..distributions import MultivariateNormal, MultivariateQExponential
-from ..lazy import LazyEvaluatedKernelTensor
+from ..lazy import _LazyEvaluatedKernelTensor, LazyEvaluatedKernelTensor
 from ..likelihoods import GaussianLikelihood, QExponentialLikelihood
 from ..models import exact_prediction_strategies
 from ..module import Module
@@ -535,7 +535,7 @@ class Kernel(Module):
 
         else:
             if settings.lazily_evaluate_kernels.on():
-                res = LazyEvaluatedKernelTensor(x1_, x2_, kernel=self, last_dim_is_batch=last_dim_is_batch, **params)
+                res = _LazyEvaluatedKernelTensor(x1_, x2_, kernel=self, last_dim_is_batch=last_dim_is_batch, **params)
             else:
                 res = to_linear_operator(super().__call__(x1_, x2_, last_dim_is_batch=last_dim_is_batch, **params))
             return res
