@@ -331,5 +331,25 @@ class TestLogMTable(BaseTestCase, unittest.TestCase):
         self.assertAllClose(table.mean(rho), torch.ones(2, dtype=torch.float64))
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestMixedDevices(BaseTestCase, unittest.TestCase):
+    # numbers (CPU tensors) or CPU tensors with tensors on a GPU: all on the GPU, values as on the CPU
+    def test_mixed_devices(self):
+        cuda = torch.device("cuda")
+        rho = torch.logspace(-2, 2, 7, dtype=torch.float64)
+        ref = log_M(1.0, 4.0, rho)
+        for args in ((1.0, 4.0, rho.to(cuda)), (1.0, torch.tensor(4.0), rho.to(cuda)),
+                     (torch.tensor(1.0, device=cuda), 4.0, rho)):
+            out = log_M(*args)
+            self.assertEqual(out.device.type, "cuda")
+            self.assertAllClose(out.cpu(), ref)
+        law = QExponentialMixing(1.0, nu=3.0, rho=rho.to(cuda))
+        self.assertEqual(law.mean.device.type, "cuda")
+        self.assertAllClose(law.mean.cpu(), QExponentialMixing(1.0, nu=3.0, rho=rho).mean)
+        self.assertEqual(law.sample().device.type, "cuda")
+        table = LogMTable(1.0, 4, device=cuda)
+        self.assertAllClose(table.log_M(rho.to(cuda)).cpu(), LogMTable(1.0, 4).log_M(rho))
+
+
 if __name__ == "__main__":
     unittest.main()

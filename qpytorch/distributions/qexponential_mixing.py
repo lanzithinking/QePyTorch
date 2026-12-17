@@ -632,10 +632,11 @@ class _TiltedQuadrature:
     """
 
     def __init__(self, power: Tensor, nu: Tensor, rho: Tensor):
+        # all on one device (e.g. a number nu, made a CPU tensor, with rho or the power on a GPU)
+        device = _common_device(rho, nu, power)
         q = power.to(_DTYPE)
-        # nu and rho on one device: that of rho, unless it is the CPU (e.g. a number nu, made a CPU tensor, with rho
-        # on a GPU, or the other way round)
-        device = rho.device if rho.device.type != "cpu" else nu.device
+        if q.device != device and q.device.type != "cpu":  # a CPU scalar works with tensors on any device
+            q = q.to(device)
         nu = nu.to(device=device, dtype=_DTYPE)
         rho = rho.to(device=device, dtype=_DTYPE)
         batch_shape = torch.broadcast_shapes(nu.shape, rho.shape)
@@ -1838,8 +1839,14 @@ def qexponential_mixing_icdf(
 # --------------------------------------------------------------------------------------------------------------------
 # the distribution
 # --------------------------------------------------------------------------------------------------------------------
-def _as_tensor(x: Union[Tensor, Number]) -> Tensor:
-    return x if isinstance(x, Tensor) else torch.tensor(float(x), dtype=_DTYPE)
+def _as_tensor(x: Union[Tensor, Number], device=None) -> Tensor:
+    x = x if isinstance(x, Tensor) else torch.tensor(float(x), dtype=_DTYPE)
+    return x if device is None else x.to(device)
+
+
+def _common_device(*args) -> torch.device:
+    """The device for a computation with `args` (tensors or numbers): that of the first tensor not on the CPU."""
+    return next((x.device for x in args if isinstance(x, Tensor) and x.device.type != "cpu"), torch.device("cpu"))
 
 
 def _result_dtype(*args) -> torch.dtype:
@@ -1887,7 +1894,8 @@ class QExponentialMixing(Distribution):
         _check_power(power)
         self._dtype = _result_dtype(power, nu, rho)
         self.power = power
-        nu, rho = broadcast_all(_as_tensor(nu), _as_tensor(rho))
+        device = _common_device(nu, rho, power)  # numbers and CPU tilts go to the device of the other arguments
+        nu, rho = broadcast_all(_as_tensor(nu, device), _as_tensor(rho, device))
         self.nu, self.rho = nu, rho
         super().__init__(batch_shape=self.nu.shape, validate_args=validate_args)
         self._quad = None
@@ -2184,8 +2192,8 @@ def kl_mixing_mixing(p: QExponentialMixing, q: QExponentialMixing) -> Tensor:
     if p.is_degenerate:
         return torch.zeros(shape, dtype=p._dtype, device=p.nu.device)
     p = p.expand(shape) if p.batch_shape != shape else p
-    dnu = (p.nu - q.nu).to(_DTYPE)
-    drho = (p.rho - q.rho).to(_DTYPE)
+    dnu = (p.nu - q.nu.to(p.nu.device)).to(_DTYPE)
+    drho = (p.rho - q.rho.to(p.rho.device)).to(_DTYPE)
     quad = p.quadrature
     w = torch.exp(quad.log_weights())
     e_log = (w * quad.nodes).sum(-1)
@@ -2204,7 +2212,7 @@ def kl_mixing_mixing(p: QExponentialMixing, q: QExponentialMixing) -> Tensor:
     if not bool(finite.all()):
         fit = torch.where(finite | (drho == 0), fit, torch.full_like(fit, -math.inf))
     res = 0.5 * dnu * e_log - 0.5 * fit - quad.log_M
-    res = res + q.log_normalizer().to(_DTYPE)
+    res = res + q.log_normalizer().to(device=res.device, dtype=_DTYPE)
     return res.to(p._dtype)
 
 
@@ -2216,7 +2224,8 @@ def log_M(power: Union[Tensor, Number], nu: Union[Tensor, Number], rho: Union[Te
     """
     q = _as_power(power)
     dtype = _result_dtype(q, nu, rho)
-    nu_t, rho_t = broadcast_all(_as_tensor(nu), _as_tensor(rho))
+    device = _common_device(nu, rho, q)
+    nu_t, rho_t = broadcast_all(_as_tensor(nu, device), _as_tensor(rho, device))
     if _is_two(q):
         return (-0.5 * rho_t).to(dtype)
     _check_power(q)
