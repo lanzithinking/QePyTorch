@@ -300,5 +300,41 @@ class TestLeadingBatches(BaseTestCase, unittest.TestCase):
                             self.assertAllClose(out[i], alone, rtol=1e-12, atol=1e-12)
 
 
+class TestSoftplusUnderflow(BaseTestCase, unittest.TestCase):
+    # the default link far in the tails of a heavy-tailed latent: the rate underflows to 0 at quadrature nodes
+    def test_finite_and_as_in_double_precision(self):
+        lik = PoissonLikelihood()
+        y = torch.tensor([0.0, 2.0, 1.0, 7.0])
+        for q, var in ((1.25, 20.0), (1.0, 5.0), (0.5, 0.5)):
+            res = {}
+            for dtype in (torch.float32, torch.float64):
+                v = torch.tensor(var, dtype=dtype, requires_grad=True)
+                m = torch.tensor([0.3, -1.0, 2.0, 1.5], dtype=dtype, requires_grad=True)
+                f = MultivariateQExponential(m, torch.eye(4, dtype=dtype) * v, power=torch.tensor(q, dtype=dtype))
+                out = lik.expected_log_prob(y.to(dtype), f)
+                grads = torch.autograd.grad(out.sum(), [v, m])
+                self.assertTrue(all(bool(torch.isfinite(t).all()) for t in (out, *grads)))
+                res[dtype] = (out, *grads)
+            for a, b in zip(res[torch.float32], res[torch.float64]):
+                self.assertAllClose(a.double(), b, rtol=1e-4, atol=1e-4)
+
+    def test_log_density(self):
+        lik = PoissonLikelihood()
+        f = torch.tensor([-150.0, -30.0, -5.0, 0.0, 3.0, 40.0], dtype=torch.float64, requires_grad=True)
+        rate = torch.nn.functional.softplus(f)
+        y = torch.tensor(3.0, dtype=torch.float64)
+        lp = lik(f).log_prob(y)
+        ref = y * torch.log(torch.log1p(torch.exp(f.detach()))) - rate.detach() - torch.lgamma(y + 1)
+        ref[0] = 3.0 * -150.0 - torch.lgamma(y + 1)  # log softplus(f) = f + O(e^f) far below 0
+        self.assertAllClose(lp, ref, rtol=1e-12, atol=1e-12)
+        g = torch.autograd.grad(lp.sum(), f)[0]
+        ref_g = y * torch.sigmoid(f.detach()) / torch.log1p(torch.exp(f.detach())) - torch.sigmoid(f.detach())
+        ref_g[0] = 3.0
+        self.assertAllClose(g, ref_g, rtol=1e-10, atol=1e-12)
+        lp32 = lik(f.detach().float()).log_prob(y.float())
+        self.assertTrue(bool(torch.isfinite(lp32).all()))
+        self.assertAllClose(lp32.double(), ref, rtol=1e-6, atol=1e-4)
+
+
 if __name__ == "__main__":
     unittest.main()

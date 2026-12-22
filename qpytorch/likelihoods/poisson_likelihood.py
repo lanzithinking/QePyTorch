@@ -155,6 +155,39 @@ class _LogRatePoisson(base_distributions.Poisson):
         return (value * f).masked_fill(value == 0, 0.0) - self.rate - (value + 1).lgamma()
 
 
+class _SoftplusPoisson(_LogRatePoisson):
+    r"""
+    A Poisson distribution with the rate :math:`\operatorname{softplus}(f)` (the default link of
+    :class:`PoissonLikelihood`), whose log density and its gradient stay finite where the rate underflows to 0 (far
+    in the tails of the latent, e.g. at the quadrature nodes of a heavy-tailed q-exponential in single precision):
+    the log-rate is :math:`f` below :math:`f=-40`, where :math:`\log\operatorname{softplus}(f)=f-e^f/2+O(e^{2f})`
+    differs from it by less than the double-precision round-off.
+    """
+
+    def __init__(self, function_samples: Tensor, validate_args=None):
+        f = function_samples
+        if f.dtype in (torch.float16, torch.bfloat16):  # at least single precision, as with the log link
+            f = f.float()
+        rate = torch.nn.functional.softplus(f)
+        # the rate is at least 4e-18 where its log is taken; clamped, so that the other branch has a finite gradient
+        self.log_rate = torch.where(f < -40.0, f, rate.clamp_min(torch.finfo(rate.dtype).tiny).log())
+        base_distributions.Poisson.__init__(self, rate, validate_args=validate_args)
+
+    def expand(self, batch_shape, _instance=None):
+        new = self._get_checked_instance(_SoftplusPoisson, _instance)
+        return super().expand(batch_shape, _instance=new)
+
+    def log_prob(self, value: Tensor) -> Tensor:
+        if self._validate_args:
+            self._validate_sample(value)
+        f = self.log_rate  # finite
+        given = torch.as_tensor(value, device=f.device)
+        value = given.to(f.dtype)
+        if _large_counts(value):
+            return _stable_log_density(f, value, self.rate, _count_terms(given, f.dtype))
+        return value * f - self.rate - (value + 1).lgamma()
+
+
 def _log_link_values(
     f: Tensor, value: Tensor, log_factorial: Tensor, terms: Optional[Tuple[Tensor, Tensor, Tensor]]
 ) -> Tensor:
@@ -743,8 +776,7 @@ class PoissonLikelihood(_OneDimensionalLikelihood):
     def forward(self, function_samples: Tensor, *args: Any, **kwargs: Any) -> Poisson:
         if self.link == "exp":
             return _LogRatePoisson(function_samples, self.max_log_rate)
-        rates = torch.nn.functional.softplus(function_samples)
-        return base_distributions.Poisson(rates)
+        return _SoftplusPoisson(function_samples)
 
     def expected_log_prob(self, observations: Tensor, function_dist: Any, *args: Any, **kwargs: Any) -> Tensor:
         r"""
