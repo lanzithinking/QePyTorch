@@ -249,11 +249,12 @@ def _v_grid(a: float, device) -> Tuple[Tensor, Tensor]:
     if key not in _V_GRID_CACHE:
         if len(_V_GRID_CACHE) > 64:
             _V_GRID_CACHE.clear()
-        u = torch.linspace(0.0, 1.0, _NUM_V_GRID + 2, dtype=_DTYPE, device=device)[1:-1]
-        v = math.pi * u * u * (3.0 - 2.0 * u)
-        L = _log_A_excess(v, a)
-        L, _ = torch.cummax(L, dim=0)  # guard against round-off
-        _V_GRID_CACHE[key] = (L.contiguous(), v.contiguous())
+        with torch.inference_mode(False), torch.no_grad():  # cached: normal tensors, also under inference mode
+            u = torch.linspace(0.0, 1.0, _NUM_V_GRID + 2, dtype=_DTYPE, device=device)[1:-1]
+            v = math.pi * u * u * (3.0 - 2.0 * u)
+            L = _log_A_excess(v, a)
+            L, _ = torch.cummax(L, dim=0)  # guard against round-off
+            _V_GRID_CACHE[key] = (L.contiguous(), v.contiguous())
     return _V_GRID_CACHE[key]
 
 
@@ -338,10 +339,11 @@ def _gauss_legendre_unit(n: int, device) -> Tuple[Tensor, Tensor]:
         import numpy as np
 
         x, w = np.polynomial.legendre.leggauss(n)
-        _GLU_CACHE[key] = (
-            torch.as_tensor(x, dtype=_DTYPE, device=device),
-            torch.as_tensor(w, dtype=_DTYPE, device=device),
-        )
+        with torch.inference_mode(False):  # cached: normal tensors, also under inference mode
+            _GLU_CACHE[key] = (
+                torch.as_tensor(x, dtype=_DTYPE, device=device),
+                torch.as_tensor(w, dtype=_DTYPE, device=device),
+            )
     return _GLU_CACHE[key]
 
 
@@ -572,7 +574,8 @@ def _log_density_table(q: float, device) -> _LogDensityTable:
     if key not in _TABLE_CACHE:
         if len(_TABLE_CACHE) > 16:
             _TABLE_CACHE.clear()
-        _TABLE_CACHE[key] = _LogDensityTable(q, device)
+        with torch.inference_mode(False), torch.no_grad():  # cached: normal tensors, also under inference mode
+            _TABLE_CACHE[key] = _LogDensityTable(q, device)
     return _TABLE_CACHE[key]
 
 
@@ -1390,7 +1393,8 @@ def _white_noise_map(q: float, device) -> _WhiteNoiseMap:
     if table is None:
         if len(_UNTILTED_CACHE) > 32:
             _UNTILTED_CACHE.clear()
-        table = _UNTILTED_CACHE[key] = _WhiteNoiseMap(q, device)
+        with torch.inference_mode(False), torch.no_grad():  # cached: normal tensors, also under inference mode
+            table = _UNTILTED_CACHE[key] = _WhiteNoiseMap(q, device)
     return table
 
 
@@ -1747,7 +1751,8 @@ def sample_qexponential_mixing(
     q_t = _as_power(power)
     _check_power(q_t)
     if device is None:
-        device = next((x.device for x in (nu, rho) if isinstance(x, Tensor)), q_t.device)
+        device = _common_device(nu, rho, q_t)  # as QExponentialMixing: the first tensor not on the CPU
+    nu, rho = (x.to(device) if isinstance(x, Tensor) else x for x in (nu, rho))
     batch_shape = _tilt_shape(nu, rho)
     if _is_two(q_t):
         return torch.ones(torch.Size(sample_shape) + batch_shape, dtype=_DTYPE, device=device)
@@ -1948,8 +1953,15 @@ class QExponentialMixing(Distribution):
                 self._quad = _TiltedQuadrature(self.power, self.nu, self.rho)
         return self._quad
 
-    def _out(self, x: Tensor) -> Tensor:
-        return x.to(self._dtype)
+    def _out(self, x: Tensor, dtype: Optional[torch.dtype] = None) -> Tensor:
+        # on the device of the law (closed forms in the power give CPU tensors for a number power)
+        return x.to(device=self.nu.device, dtype=self._dtype if dtype is None else dtype)
+
+    def _on_device(self, value: Union[Tensor, Number]) -> Tensor:
+        """Values given to a method (quantiles, probabilities, uniforms, powers k), on the device of the law."""
+        if isinstance(value, Tensor):
+            return value.to(self.nu.device)
+        return torch.as_tensor(value, dtype=_DTYPE, device=self.nu.device)
 
     def _full(self, value: float) -> Tensor:
         return torch.full(self.batch_shape, value, dtype=self._dtype, device=self.nu.device)
@@ -1994,6 +2006,7 @@ class QExponentialMixing(Distribution):
                 exact = _exp_or_inf(_log_M_at_zero(q, nu + 2.0 * k_val) - quad.log_M)
                 res = torch.where(quad.rho_zero, exact, res)
             return self._out(res)
+        k = self._on_device(k)
         return self._out(torch.exp(log_M(self.power, self.nu + 2.0 * k, self.rho) - quad.log_M))
 
     @property
@@ -2030,35 +2043,40 @@ class QExponentialMixing(Distribution):
         nu = self.nu.to(_DTYPE).unsqueeze(-1)
         rho = self.rho.to(_DTYPE).unsqueeze(-1)
         s = quad.nodes
-        log_dens = _log_p(s, q) - s + 0.5 * nu * s - 0.5 * rho * torch.exp(s)
+        # nodes above _S_MAX only where rho = 0 (as in the normalizer): no 0 * inf
+        log_dens = _log_p(s, q) - s + 0.5 * nu * s - 0.5 * rho * torch.exp(s.clamp_max(_S_MAX))
         log_dens = log_dens - quad.log_M.unsqueeze(-1)
         weights = torch.exp(quad.log_weights())
         # nodes of zero weight may have a log density of -inf (q = 1 at the far left): leave them out
         log_dens = torch.where(weights > 0, log_dens, torch.zeros_like(log_dens))
         return self._out(-(weights * log_dens).sum(-1))
 
-    def gauss_rule(self, num_nodes: int = 16) -> Tuple[Tensor, Tensor]:
+    def gauss_rule(self, num_nodes: int = 16, dtype: Optional[torch.dtype] = None) -> Tuple[Tensor, Tensor]:
         r"""
         A `num_nodes`-point Gauss rule for the law of :math:`\log\xi` (exact for polynomials in :math:`\log\xi` of degree
         :math:`2n-1` up to the accuracy of the underlying quadrature), obtained by the Stieltjes procedure.
         Differentiable in :math:`q,\nu,\rho`.
 
+        :param dtype: The precision of the rule (default: that of the law). It is computed in double precision and
+            rounded once to it.
         :return: nodes :math:`\xi_k` and log weights, both of shape `batch_shape x num_nodes`
             (a single node at 1 for :math:`q=2`).
         """
+        dtype = self._dtype if dtype is None else dtype
         if self.is_degenerate:
             return (
-                torch.ones(*self.batch_shape, 1, dtype=self._dtype, device=self.nu.device),
-                torch.zeros(*self.batch_shape, 1, dtype=self._dtype, device=self.nu.device),
+                torch.ones(*self.batch_shape, 1, dtype=dtype, device=self.nu.device),
+                torch.zeros(*self.batch_shape, 1, dtype=dtype, device=self.nu.device),
             )
         quad = self.quadrature
         s_nodes, log_w = quad.gauss_rule(num_nodes)
-        return self._out(torch.exp(s_nodes)), self._out(log_w)
+        return self._out(torch.exp(s_nodes), dtype), self._out(log_w, dtype)
 
     # ---------------------------------------------------------------- density, cdf
     def log_prob(self, value: Tensor) -> Tensor:
         if self._validate_args:
             self._validate_sample(value)
+        value = self._on_device(value)
         if self.is_degenerate:
             return self._out(torch.where(value == 1, 0.0, -math.inf))
         s = torch.log(value.to(_DTYPE))
@@ -2072,6 +2090,7 @@ class QExponentialMixing(Distribution):
         return self._out(res)
 
     def cdf(self, value: Tensor) -> Tensor:
+        value = self._on_device(value)
         if self.is_degenerate:
             return self._out((value >= 1).to(_DTYPE))
         quad = self.quadrature
@@ -2103,6 +2122,7 @@ class QExponentialMixing(Distribution):
         """
         if method not in ("quadrature", "grid"):
             raise ValueError(f"Unknown method {method!r}: use 'quadrature' or 'grid'.")
+        value = self._on_device(value)
         if self.is_degenerate:
             return self._out(torch.ones_like(value, dtype=_DTYPE))
         if method == "grid":
@@ -2132,7 +2152,7 @@ class QExponentialMixing(Distribution):
             return self._out(_sample_untilted(self.power, shape, self.nu.device))
         if base_samples is None:
             base_samples = torch.rand(shape, dtype=_DTYPE, device=self.nu.device)
-        return self._out(torch.exp(self.quadrature.icdf(base_samples)))
+        return self._out(torch.exp(self.quadrature.icdf(self._on_device(base_samples))))
 
     def sample(
         self,
@@ -2288,12 +2308,12 @@ class LogMTable:
         if key not in LogMTable._cache:
             if len(LogMTable._cache) > 64:
                 LogMTable._cache.clear()
-            lr = torch.linspace(log_rho_min, log_rho_max, self.num, dtype=_DTYPE, device=self.device)
-            rho = lr.exp()
-            with torch.no_grad():
+            with torch.inference_mode(False), torch.no_grad():  # cached: normal tensors, also under inference mode
+                lr = torch.linspace(log_rho_min, log_rho_max, self.num, dtype=_DTYPE, device=self.device)
+                rho = lr.exp()
                 lm = torch.cat([log_M(q, self.nu, rho[i : i + 1000]) for i in range(0, self.num, 1000)])
                 lm2 = torch.cat([log_M(q, self.nu + 2.0, rho[i : i + 1000]) for i in range(0, self.num, 1000)])
-            LogMTable._cache[key] = (lm.to(_DTYPE), (lm2 - lm).to(_DTYPE))
+                LogMTable._cache[key] = (lm.to(_DTYPE), (lm2 - lm).to(_DTYPE))
         self.lm, self.lmx = LogMTable._cache[key]  # log M_nu and log E[xi | nu, rho] on the grid
 
     def _position(self, rho: Tensor) -> Tuple[Tensor, Tensor]:

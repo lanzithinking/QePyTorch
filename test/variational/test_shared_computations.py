@@ -211,11 +211,53 @@ class TestKernelDiagonal(BaseTestCase, unittest.TestCase):
             self.assertIsInstance(covar, qpytorch.lazy.LazyEvaluatedKernelTensor)
             self.assertAllClose(covar.diagonal(dim1=-1, dim2=-2), covar.to_dense().diagonal(dim1=-1, dim2=-2))
 
+    def test_kernel_returning_a_full_matrix(self):
+        class Dot(qpytorch.kernels.Kernel):  # ignores diag=True, as a dense kernel may
+            def forward(self, x1, x2, diag=False, **params):
+                return x1 @ x2.mT
+
+        x = torch.randn(5, 2)
+        covar = Dot()(x)
+        self.assertAllClose(covar.diagonal(dim1=-1, dim2=-2), (x * x).sum(-1))
+        self.assertAllClose(Dot()(x, diag=True), (x * x).sum(-1))
+
     def test_variational_model_with_qpytorch_kernel(self):
         model = _SV(torch.tensor(1.0), kernel=qpytorch.kernels.RQKernel(batch_shape=torch.Size([3])), scale=False)
         model.train()
         out = model(torch.rand(3, 20, 2))  # more inputs than inducing points: the diagonal of K_xx
         self.assertTrue(bool(torch.isfinite(out.variance).all()))
+
+
+class TestMigration(BaseTestCase, unittest.TestCase):
+    seed = 0
+
+    def test_evaluated_model_moved_to_double(self):
+        # the caches of evaluation mode (q(u), the prior, the Cholesky factor) go with a change of dtype or device
+        for power in (None, torch.tensor(1.0, dtype=torch.float64)):
+            model = _SV(power)
+            _perturb(model)
+            model.eval()
+            x = torch.rand(3, 6, 2)
+            model(x)  # fills the caches in float32
+            model.double()
+            out = model(x.double())
+            self.assertEqual(out.mean.dtype, torch.float64)
+            fresh = _SV(power).double()
+            fresh.load_state_dict(model.state_dict())
+            fresh.eval()
+            ref = fresh(x.double())
+            self.assertAllClose(out.mean, ref.mean)
+            self.assertAllClose(out.variance, ref.variance)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+    def test_evaluated_model_moved_to_gpu(self):
+        model = _SV(torch.tensor(1.0))
+        _perturb(model)
+        model.eval()
+        x = torch.rand(3, 6, 2)
+        ref = model(x).mean
+        model.cuda()
+        self.assertAllClose(model(x.cuda()).mean.cpu(), ref, rtol=1e-4, atol=1e-5)
 
 
 if __name__ == "__main__":

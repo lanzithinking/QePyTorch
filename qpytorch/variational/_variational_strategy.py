@@ -184,6 +184,11 @@ class _VariationalStrategy(Module, ABC):
     def _clear_cache(self) -> None:
         clear_cache_hook(self)
 
+    def _apply(self, fn, *args, **kwargs):
+        # the tensors cached in evaluation mode (q(u), the prior, Cholesky factors) belong to the old device or dtype
+        self._clear_cache()
+        return super()._apply(fn, *args, **kwargs)
+
     def _expand_inputs(self, x: Tensor, inducing_points: Tensor) -> tuple[Tensor, Tensor]:
         """
         Pre-processing step in __call__ to make x the same batch_shape as the inducing points

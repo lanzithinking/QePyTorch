@@ -445,7 +445,7 @@ class _RateLaw:
         if key not in _LAW_CACHE:
             if len(_LAW_CACHE) > 32:
                 _LAW_CACHE.clear()
-            with torch.no_grad():
+            with torch.inference_mode(False), torch.no_grad():  # cached: normal tensors, also under inference mode
                 law = cls(function_dist, work)
                 law.moments()
                 _LAW_CACHE[key] = law

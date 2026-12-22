@@ -52,7 +52,8 @@ def mixing_gauss_rule(
     """
     if not _uses_mixing(dist):
         return None
-    xi, log_w = dist.mixing.gauss_rule(num_nodes)  # mixing batch_shape x J
+    # in double precision, rounded once to `dtype` (a half-precision law would round its nodes before)
+    xi, log_w = dist.mixing.gauss_rule(num_nodes, dtype=torch.float64)  # mixing batch_shape x J
     xi, w = xi.movedim(-1, 0), log_w.exp().movedim(-1, 0)
     trailing = _event_trailing(dist)  # the tilt is per batch: append the event dimensions
     xi, w = xi.reshape(*xi.shape, *trailing), w.reshape(*w.shape, *trailing)

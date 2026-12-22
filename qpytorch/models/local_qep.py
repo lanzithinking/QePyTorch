@@ -317,7 +317,10 @@ class LocalQEPLinearModel:
         t0 = time.time()
         if prior.is_gaussian:
             return self._gaussian_draws(prior, s, s2, num_samples, on_sample, verbose, generator, t0)
-        u = self.map(s, s2, max_iter=20)["u"] if u0 is None else u0.clone()
+        if u0 is None:
+            u = self.map(s, s2, max_iter=20)["u"]
+        else:
+            u = torch.as_tensor(u0).to(dtype=self.dtype, device=self.device).clone()
         kept = []
         n_iter = burn + num_samples * thin
         sizes = self.sizes.to(self.dtype)

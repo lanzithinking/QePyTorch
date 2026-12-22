@@ -28,6 +28,10 @@ class _LazyEvaluatedKernelTensor(LazyEvaluatedKernelTensor):
         res = super(Kernel, self.kernel).__call__(
             self.x1, self.x2, diag=True, last_dim_is_batch=self.last_dim_is_batch, **self.params
         )
+        # a kernel that returns the full matrix in diagonal mode: its diagonal (as in Kernel.__call__ with diag=True)
+        if not isinstance(res, LazyEvaluatedKernelTensor):
+            if res.dim() == self.x1.dim() and res.shape[-2:] == torch.Size((self.x1.size(-2), self.x2.size(-2))):
+                res = res.diagonal(dim1=-1, dim2=-2)
 
         # Now we'll make sure that the shape we're getting from diag makes sense
         if settings.debug.on():
