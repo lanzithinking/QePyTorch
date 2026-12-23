@@ -3,6 +3,7 @@
 import math
 import unittest
 
+import numpy as np
 import torch
 
 from qpytorch.distributions import (
@@ -330,6 +331,22 @@ class TestLogMTable(BaseTestCase, unittest.TestCase):
         self.assertAllClose(table.log_M(rho), -rho / 2)
         self.assertAllClose(table.mean(rho), torch.ones(2, dtype=torch.float64))
 
+    def test_numbers_and_arrays(self):
+        # numbers and NumPy arrays (for scalar loops): the interpolation of the tensor path, to rounding
+        rho = np.concatenate([np.exp(np.linspace(-25.0, 65.0, 301)), [0.0, 1.0, 16384.0]])
+        for q, nu in ((1.0, 16384), (0.5, 3), (2.0, 7)):
+            table = LogMTable(q, nu)
+            ref = torch.as_tensor(rho, dtype=torch.float64)
+            for name in ("log_M", "log_mean", "mean"):
+                method = getattr(table, name)
+                expected = method(ref).numpy()
+                arr = method(rho)
+                self.assertIsInstance(arr, np.ndarray)
+                np.testing.assert_allclose(arr, expected, rtol=1e-14, atol=1e-300)
+                scalars = np.array([method(float(r)) for r in rho])
+                self.assertIsInstance(method(1.5), float)
+                np.testing.assert_allclose(scalars, expected, rtol=1e-14, atol=1e-300)
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestMixedDevices(BaseTestCase, unittest.TestCase):
@@ -338,8 +355,11 @@ class TestMixedDevices(BaseTestCase, unittest.TestCase):
         cuda = torch.device("cuda")
         rho = torch.logspace(-2, 2, 7, dtype=torch.float64)
         ref = log_M(1.0, 4.0, rho)
-        for args in ((1.0, 4.0, rho.to(cuda)), (1.0, torch.tensor(4.0), rho.to(cuda)),
-                     (torch.tensor(1.0, device=cuda), 4.0, rho)):
+        for args in (
+            (1.0, 4.0, rho.to(cuda)),
+            (1.0, torch.tensor(4.0), rho.to(cuda)),
+            (torch.tensor(1.0, device=cuda), 4.0, rho),
+        ):
             out = log_M(*args)
             self.assertEqual(out.device.type, "cuda")
             self.assertAllClose(out.cpu(), ref)
@@ -349,6 +369,10 @@ class TestMixedDevices(BaseTestCase, unittest.TestCase):
         self.assertEqual(law.sample().device.type, "cuda")
         table = LogMTable(1.0, 4, device=cuda)
         self.assertAllClose(table.log_M(rho.to(cuda)).cpu(), LogMTable(1.0, 4).log_M(rho))
+        # numbers and NumPy arrays with a table on the GPU: host values
+        self.assertIsInstance(table.mean(1.5), float)
+        self.assertAlmostEqual(table.log_M(1.5), LogMTable(1.0, 4).log_M(1.5), places=12)
+        self.assertTrue(np.allclose(table.mean(rho.numpy()), LogMTable(1.0, 4).mean(rho).numpy()))
 
 
 if __name__ == "__main__":

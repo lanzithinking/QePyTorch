@@ -2279,7 +2279,10 @@ class LogMTable:
     The lookup is a cubic Hermite interpolation in :math:`\log\rho` with the exact slopes
     :math:`\partial\log M_\nu/\partial\rho=-\mathbb E[\xi\mid\nu,\rho]/2`, and it is differentiable in
     :math:`\rho` with that derivative. :meth:`mean` gives :math:`\mathbb E[\xi\mid\nu,\rho]=M_{\nu+2}(\rho)/
-    M_\nu(\rho)`, the mean of :math:`F_q^{(\nu,\rho)}` (the weights of EM for a MAP estimate). Values of
+    M_\nu(\rho)`, the mean of :math:`F_q^{(\nu,\rho)}` (the weights of EM for a MAP estimate). The methods also
+    take a number or a NumPy array, and then return a float or an array (computed with Python floats or NumPy, the
+    same interpolation, without gradient): a few microseconds per call, for scalar loops such as SciPy optimizers
+    and root finders. Values of
     :math:`\rho` outside :math:`[e^{\text{log\_rho\_min}}, e^{\text{log\_rho\_max}}]` are clamped to the range
     (for :math:`\nu\ge q+1`, :math:`M_\nu(\rho)\to\infty` as :math:`\rho\to0`). For :math:`q=2`,
     :math:`\log M_\nu(\rho)=-\rho/2` exactly.
@@ -2302,6 +2305,7 @@ class LogMTable:
         self.gaussian = abs(q - 2.0) < 1e-12
         self.lr0, self.num = float(log_rho_min), int(num)
         self.dlr = (float(log_rho_max) - float(log_rho_min)) / (self.num - 1)
+        self._host = None  # the table as Python lists and NumPy arrays, for numbers and arrays (see _lookup_host)
         if self.gaussian:
             return
         key = (round(q, 15), self.nu, self.lr0, float(log_rho_max), self.num, str(self.device))
@@ -2337,20 +2341,60 @@ class LogMTable:
         log_mean = lmx[i] * (1 - t) + lmx[i + 1] * t
         return log_m.to(rho.dtype), log_mean.to(rho.dtype)
 
-    def log_M(self, rho: Tensor) -> Tensor:
-        r""":math:`\log M_\nu(\rho)` (differentiable in `rho`)."""
+    def _lookup_host(self, rho) -> tuple:
+        """:meth:`_lookup` for a number (Python floats) or a NumPy array (NumPy), without tensors."""
+        if self._host is None:
+            lm, lmx = self.lm.cpu().numpy(), self.lmx.cpu().numpy()
+            self._host = (lm.tolist(), lmx.tolist(), lm, lmx, math.exp(self.dlr))
+        lm_l, lmx_l, lm_a, lmx_a, step = self._host
+        lr0, dlr = self.lr0, self.dlr
+        if isinstance(rho, Number):
+            x = (math.log(max(float(rho), 1e-300)) - lr0) / dlr
+            x = min(max(x, 0.0), self.num - 1 - 1e-9)
+            i = int(x)  # (x >= 0)
+            t = x - i
+            m0, m1, e0, e1 = lm_l[i], lm_l[i + 1], lmx_l[i], lmx_l[i + 1]
+            exp = math.exp
+        else:
+            x = (np.log(np.maximum(np.asarray(rho, dtype=np.float64), 1e-300)) - lr0) / dlr
+            x = np.clip(x, 0.0, self.num - 1 - 1e-9)
+            i = x.astype(np.intp)
+            t = x - i
+            m0, m1, e0, e1 = lm_a[i], lm_a[i + 1], lmx_a[i], lmx_a[i + 1]
+            exp = np.exp
+        r0 = exp(lr0 + i * dlr)
+        d0 = -0.5 * r0 * exp(e0) * dlr  # d log M / d log rho at the nodes
+        d1 = -0.5 * (r0 * step) * exp(e1) * dlr
+        t2 = t * t
+        t3 = t2 * t
+        log_m = (2 * t3 - 3 * t2 + 1) * m0 + (t3 - 2 * t2 + t) * d0 + (-2 * t3 + 3 * t2) * m1 + (t3 - t2) * d1
+        return log_m, e0 * (1 - t) + e1 * t
+
+    def log_M(self, rho: Union[Tensor, Number, np.ndarray]) -> Union[Tensor, float, np.ndarray]:
+        r""":math:`\log M_\nu(\rho)` (differentiable in `rho`, if a tensor)."""
+        if not isinstance(rho, Tensor):
+            if self.gaussian:
+                return -0.5 * (float(rho) if isinstance(rho, Number) else np.asarray(rho, dtype=np.float64))
+            return self._lookup_host(rho)[0]
         if self.gaussian:
             return -0.5 * rho
         return _TableLogM.apply(rho, self)
 
-    def log_mean(self, rho: Tensor) -> Tensor:
+    def log_mean(self, rho: Union[Tensor, Number, np.ndarray]) -> Union[Tensor, float, np.ndarray]:
         r""":math:`\log\mathbb E[\xi\mid\nu,\rho]` (no gradient)."""
+        if not isinstance(rho, Tensor):
+            if self.gaussian:
+                return 0.0 if isinstance(rho, Number) else np.zeros(np.shape(rho))
+            return self._lookup_host(rho)[1]
         if self.gaussian:
             return torch.zeros_like(rho)
         return self._lookup(rho.detach())[1]
 
-    def mean(self, rho: Tensor) -> Tensor:
+    def mean(self, rho: Union[Tensor, Number, np.ndarray]) -> Union[Tensor, float, np.ndarray]:
         r""":math:`\mathbb E[\xi\mid\nu,\rho]=M_{\nu+2}(\rho)/M_\nu(\rho)`, the mean of :math:`F_q^{(\nu,\rho)}`."""
+        if not isinstance(rho, Tensor):
+            log_mean = self.log_mean(rho)
+            return math.exp(log_mean) if isinstance(rho, Number) else np.exp(log_mean)
         return torch.exp(self.log_mean(rho))
 
     def __repr__(self) -> str:
