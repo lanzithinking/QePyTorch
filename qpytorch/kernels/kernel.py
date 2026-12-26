@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Union
+from typing import Optional, Union
 
 import warnings
 from abc import abstractmethod
@@ -527,9 +527,14 @@ class Kernel(Module):
         if diag:
             res = super().__call__(x1_, x2_, diag=True, last_dim_is_batch=last_dim_is_batch, **params)
             # Did this Kernel eat the diag option?
-            # If it does not return a LazyEvaluatedKernelTensor, we can call diag on the output
+            # If it does not return a LazyEvaluatedKernelTensor, we can call diag on the output: where it has the
+            # shape of the full matrix (not that of the diagonal, also where the batch size equals the number of points)
             if not isinstance(res, LazyEvaluatedKernelTensor):
-                if res.dim() == x1_.dim() and res.shape[-2:] == torch.Size((x1_.size(-2), x2_.size(-2))):
+                full = self._full_shape(x1_, x2_, last_dim_is_batch)
+                if full is None:
+                    if res.dim() == x1_.dim() and res.shape[-2:] == torch.Size((x1_.size(-2), x2_.size(-2))):
+                        res = res.diagonal(dim1=-1, dim2=-2)
+                elif res.shape != full[:-1] and res.shape == full:
                     res = res.diagonal(dim1=-1, dim2=-2)
             return res
 
@@ -539,6 +544,16 @@ class Kernel(Module):
             else:
                 res = to_linear_operator(super().__call__(x1_, x2_, last_dim_is_batch=last_dim_is_batch, **params))
             return res
+
+    def _full_shape(self, x1: Tensor, x2: Tensor, last_dim_is_batch: bool) -> Optional[torch.Size]:
+        """The shape of the full kernel matrix of `x1` and `x2` (None where it cannot be told from the shapes)."""
+        try:
+            batch = torch.broadcast_shapes(self.batch_shape, x1.shape[:-2], x2.shape[:-2])
+        except RuntimeError:
+            return None
+        if last_dim_is_batch:
+            batch = batch + x1.shape[-1:]
+        return batch + torch.Size((x1.size(-2), x2.size(-2)))
 
     def __getstate__(self):
         # JIT ScriptModules cannot be pickled

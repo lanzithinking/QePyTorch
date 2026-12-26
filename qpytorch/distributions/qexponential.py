@@ -20,8 +20,10 @@ __all__ = ["QExponential"]
 
 
 def _as_tilt(value: Union[Tensor, Number], like: Tensor) -> Tensor:
+    """A tilt as a tensor on the device of `like` (a number in double precision; a tensor keeps its dtype and
+    gradient)."""
     if isinstance(value, Tensor):
-        return value
+        return value if value.device == like.device else value.to(like.device)
     return torch.tensor(float(value), dtype=torch.float64, device=like.device)
 
 
@@ -146,7 +148,7 @@ class QExponential(Distribution):
             return torch.ones((), dtype=self.loc.dtype, device=self.loc.device)
         if self._constant_untilted:
             return qexponential_kappa(self.power).sqrt().to(self.loc.dtype)
-        return self.mixing.mean_inverse.sqrt().to(self.loc.dtype)
+        return self.mixing.mean_inverse.sqrt().to(device=self.loc.device, dtype=self.loc.dtype)
 
     def expand(self, batch_shape, _instance=None):
         new = self._get_checked_instance(QExponential, _instance)
@@ -174,8 +176,10 @@ class QExponential(Distribution):
             return torch.ones(shape, dtype=self.loc.dtype, device=self.loc.device)
         mixing = self.mixing
         if mixing.batch_shape == torch.Size():
-            return mixing.rsample(shape).to(self.loc.dtype)
-        return mixing.expand(self.batch_shape).rsample(torch.Size(sample_shape)).to(self.loc.dtype)
+            xi = mixing.rsample(shape)
+        else:
+            xi = mixing.expand(self.batch_shape).rsample(torch.Size(sample_shape))
+        return xi.to(device=self.loc.device, dtype=self.loc.dtype)
 
     def rsample(self, sample_shape: torch.Size = torch.Size(), rescale: bool = False) -> Tensor:
         r"""

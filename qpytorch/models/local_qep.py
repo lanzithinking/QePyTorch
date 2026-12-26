@@ -154,7 +154,7 @@ class LocalQEPLinearModel:
         if u0 is None:
             R = self._chol(torch.full((self.L,), 1.0 / s, dtype=self.dtype, device=self.device), s2)
             u0 = torch.cholesky_solve((self.bu / s2)[:, None], R)[:, 0]
-        u = u0.clone()
+        u = self._start(u0)
         nlps, t0, step = [self.neg_log_posterior(u, s, s2)], time.time(), math.inf
         for it in range(max_iter):
             W = prior.mixing_weights(u)
@@ -309,6 +309,12 @@ class LocalQEPLinearModel:
         draws of the coefficients :math:`\mathbf w` (`num_samples x L`), or passes each to `on_sample` (and returns
         None) to save memory. All random numbers come from `generator` (default: the global one).
 
+        The chain starts from `u0`, or by default from a few EM steps towards the MAP estimate (:meth:`map`). Where
+        that leaves a group exactly at zero whose conditional law :math:`F_q^{(n_g,0)}` is improper
+        (:math:`n_g\ge q+1`, e.g. coefficients the data do not see), it starts instead from a draw of
+        :math:`\mathbf u\mid\boldsymbol\xi=\mathbf 1,\mathbf y` (from `generator`); a given `u0` with such groups is
+        refused.
+
         For :math:`q=2` the posterior of :math:`\mathbf u` is Gaussian: the draws are `num_samples` independent exact
         draws from it (one Cholesky factor), and `burn`, `thin` and `u0` have no effect.
         """
@@ -317,13 +323,25 @@ class LocalQEPLinearModel:
         t0 = time.time()
         if prior.is_gaussian:
             return self._gaussian_draws(prior, s, s2, num_samples, on_sample, verbose, generator, t0)
+        sizes = self.sizes.to(self.dtype)
         if u0 is None:
             u = self.map(s, s2, max_iter=20)["u"]
+            if self._improper(prior, u, sizes).any():  # e.g. unobserved groups at zero: from u | xi = 1, y
+                R = self._chol(torch.full((self.L,), 1.0 / s, dtype=self.dtype, device=self.device), s2)
+                eps = torch.randn(self.L, 1, generator=generator, dtype=self.dtype, device=self.device)
+                mean = torch.cholesky_solve((self.bu / s2)[:, None], R)
+                u = (mean + torch.linalg.solve_triangular(R.T, eps, upper=True))[:, 0]
         else:
-            u = torch.as_tensor(u0).to(dtype=self.dtype, device=self.device).clone()
+            u = self._start(u0)
+            bad = self._improper(prior, u, sizes)
+            if bad.any():
+                groups = bad.nonzero().flatten()[:5].tolist()
+                raise ValueError(
+                    f"u0 is zero on groups {groups}{' ...' if int(bad.sum()) > 5 else ''} of size >= q + 1, where the "
+                    "conditional law of the mixing variable is improper; start elsewhere (or leave u0 out)."
+                )
         kept = []
         n_iter = burn + num_samples * thin
-        sizes = self.sizes.to(self.dtype)
         for it in range(n_iter):
             xi = QExponentialMixing(self.power, nu=sizes, rho=prior.mahalanobis(u)).sample(generator=generator)
             R = self._chol(prior.expand_groups(xi) / s, s2)
@@ -339,6 +357,19 @@ class LocalQEPLinearModel:
             if verbose and (it + 1) % max(1, n_iter // 10) == 0:
                 print(f"gibbs {it + 1}/{n_iter} ({time.time() - t0:.1f}s)")  # noqa: T001
         return torch.stack(kept) if on_sample is None else None
+
+    def _start(self, u0) -> Tensor:
+        """A starting point `u0` (`L`) as a tensor of the model: its dtype and device, a copy."""
+        u = torch.as_tensor(u0).to(dtype=self.dtype, device=self.device).reshape(-1).clone()
+        if u.numel() != self.L:
+            raise ValueError(f"u0 has {u.numel()} entries for {self.L} coefficients.")
+        return u
+
+    def _improper(self, prior: LocalQExponential, u: Tensor, sizes: Tensor) -> Tensor:
+        """The groups where xi_g | u is improper: r_g = 0 and n_g >= q + 1 (none for q = 2)."""
+        if prior.is_gaussian:
+            return torch.zeros(self.G, dtype=torch.bool, device=self.device)
+        return (prior.mahalanobis(u) == 0) & (sizes >= float(torch.as_tensor(self.power)) + 1.0)
 
     def _gaussian_draws(self, prior, s, s2, num_samples, on_sample, verbose, generator, t0, block: int = 64):
         r"""Independent exact draws of :math:`\mathbf w` from the Gaussian posterior (:math:`q=2`, :math:`\xi=1`)."""

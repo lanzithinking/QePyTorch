@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 from typing import Any, Callable, Optional, Tuple
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -50,15 +51,49 @@ def mixing_gauss_rule(
         :math:`\xi_j` and weights :math:`w_j` of shape `num_nodes x ...`, where `...` broadcasts against
         `dist.mean` (right-aligned), so that :math:`\mathbb E[h(\xi)]\approx\sum_j w_j h(\xi_j)`.
     """
+    rule = _mixing_log_rule(dist, num_nodes, dtype)
+    return None if rule is None else (rule[0], rule[1].exp())
+
+
+def _mixing_log_rule(
+    dist: Any, num_nodes: int = 16, dtype: Optional[torch.dtype] = None
+) -> Optional[Tuple[Tensor, Tensor]]:
+    """:func:`mixing_gauss_rule` with log weights (for integration in the log domain)."""
     if not _uses_mixing(dist):
         return None
     # in double precision, rounded once to `dtype` (a half-precision law would round its nodes before)
     xi, log_w = dist.mixing.gauss_rule(num_nodes, dtype=torch.float64)  # mixing batch_shape x J
-    xi, w = xi.movedim(-1, 0), log_w.exp().movedim(-1, 0)
+    xi, log_w = xi.movedim(-1, 0), log_w.movedim(-1, 0)
     trailing = _event_trailing(dist)  # the tilt is per batch: append the event dimensions
-    xi, w = xi.reshape(*xi.shape, *trailing), w.reshape(*w.shape, *trailing)
+    xi, log_w = xi.reshape(*xi.shape, *trailing), log_w.reshape(*log_w.shape, *trailing)
     dtype = dist.mean.dtype if dtype is None else dtype
-    return xi.to(dtype), w.to(dtype)
+    device = dist.mean.device
+    return xi.to(device=device, dtype=dtype), log_w.to(device=device, dtype=dtype)
+
+
+def _working_dtype(dtype: torch.dtype) -> torch.dtype:
+    """At least single precision (the conditional scales and weights of half-precision marginals overflow)."""
+    return torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+
+
+_HALF_RANGE_RULES: dict = {}
+_DECREMENT = 1e-6  # (of the mode search in the adaptive rule)
+
+
+def _half_range_rule(num_nodes: int) -> Tuple[Tensor, Tensor]:
+    r"""
+    The `num_nodes`-point Gauss rule for :math:`\int_0^\infty e^{-x^2}h(x)\,dx` (nodes :math:`x_k>0` and log
+    weights, in double precision on the CPU; computed once by the Stieltjes procedure on a fine Gauss-Legendre
+    discretization of :math:`[0,9]`).
+    """
+    if num_nodes not in _HALF_RANGE_RULES:
+        with torch.inference_mode(False), torch.no_grad():
+            t, wt = np.polynomial.legendre.leggauss(1000)
+            x = torch.as_tensor(4.5 * (t + 1.0), dtype=torch.float64)
+            log_w = torch.as_tensor(np.log(4.5 * wt), dtype=torch.float64) - x.square()
+            nodes, log_g = _gauss_rule_on_grid(x, log_w, num_nodes)
+            _HALF_RANGE_RULES[num_nodes] = (nodes, log_g + log_w.logsumexp(-1))
+    return _HALF_RANGE_RULES[num_nodes]
 
 
 def _mixing_grid(dist: Any) -> Tuple[Tensor, Tensor]:
@@ -143,14 +178,15 @@ class QExponentialQuadrature1D(GaussHermiteQuadrature1D):
         r"""
         :math:`\mathbb E[\text{func}(f)]` for the marginals `dists`. `num_dims`: the number of dimensions of the result
         (at least that of the marginals; more where `func` broadcasts them against observations with leading batch
-        dimensions), so that the quadrature dimensions stay ahead of them.
+        dimensions), so that the quadrature dimensions stay ahead of them. Half-precision marginals are integrated in
+        single precision (their conditional scales and weights overflow), which is the precision of the result.
         """
-        rule = mixing_gauss_rule(dists, self.num_mixing_nodes)
-        means, variances = dists.mean, dists.variance
-        if rule is None:
-            if num_dims is None or num_dims <= means.dim():
-                return super().forward(func, dists)
-            locations = self.locations.to(means).reshape(-1, *([1] * num_dims))  # K x 1 ... (Gauss-Hermite)
+        work = _working_dtype(dists.mean.dtype)  # (half precision: in single precision, as the result)
+        rule = mixing_gauss_rule(dists, self.num_mixing_nodes, dtype=work)
+        means, variances = dists.mean.to(work), dists.variance.to(work)
+        if rule is None:  # (Gauss-Hermite, with the nodes on the device of the marginals)
+            num_dims = max(means.dim(), num_dims or 0)
+            locations = self.locations.to(means).reshape(-1, *([1] * num_dims))  # K x 1 ...
             values = func(torch.sqrt(2.0 * variances) * locations + means)
             weights = self.weights.to(values).reshape(-1, *([1] * (values.dim() - 1)))
             return (values * weights).sum(0) / math.sqrt(math.pi)
@@ -173,50 +209,67 @@ class QExponentialQuadrature1D(GaussHermiteQuadrature1D):
         `log_func` elementwise in :math:`f`. With `adaptive`, where the rule does not resolve the integrand (a node
         carries more than 1.35 times the largest Gauss-Hermite weight share, a share of the mass at which the error of
         the rule reaches about :math:`10^{-9}` for Poisson counts, or the largest term is at an outermost node: the
-        integrand is narrow or far in a tail of the marginal), the Gauss-Hermite rule is centred at the mode of the
-        integrand, with the Laplace scale (adaptive Gauss-Hermite quadrature; the nodes are placed without gradient,
-        the gradient flows through the log density of the marginal at the nodes and through `log_func`). The other
-        entries keep the plain rule. The mode is found with derivatives of `log_func` by autograd, or by central
-        differences in inference mode (where autograd is not available), in double precision where `log_func` accepts
-        it. `num_dims`: as in :meth:`forward`.
+        integrand is narrow, far in a tail of the marginal, or cut off on one side), the integral is split at the mode
+        of the integrand and each side is integrated by a half-range Gauss rule with its own scale (see
+        :meth:`_adaptive_terms`; the nodes are placed without gradient, the gradient flows through the log density of
+        the marginal at the nodes and through `log_func`). The other entries keep the plain rule, and so do those whose
+        mode is not found. The mode is found with derivatives of `log_func` by autograd, or by central differences in
+        inference mode (where autograd is not available), in double precision where `log_func` accepts it.
+        Half precision and `num_dims`: as in :meth:`forward`.
+        The mixing rule is not adapted: for heavy tails (:math:`q\le1/2`) and observations far in a tail of a narrow
+        marginal (e.g. a count of 30 where :math:`f\approx0\pm0.1`), the integral comes from the few small
+        :math:`\xi` that reach them, and `num_mixing_nodes` has to grow (to 32 or 64) for an error below
+        :math:`10^{-2}`.
         """
-        rule = mixing_gauss_rule(dists, self.num_mixing_nodes)
-        means, variances = dists.mean, dists.variance
+        work = _working_dtype(dists.mean.dtype)
+        rule = _mixing_log_rule(dists, self.num_mixing_nodes, dtype=work)
+        means, variances = dists.mean.to(work), dists.variance.to(work)
         if rule is None:
             xi = torch.ones(1, dtype=means.dtype, device=means.device)
             log_w = torch.zeros(1, dtype=means.dtype, device=means.device)
         else:
-            xi, w = rule
-            log_w = w.clamp_min(1e-300).log()
+            xi, log_w = rule
         num_dims = max(means.dim(), xi.dim() - 1, num_dims or 0)
         xi, log_w = _left_pad(xi, num_dims).unsqueeze(0), _left_pad(log_w, num_dims).unsqueeze(0)  # 1 x J x ...
         x = self.locations.to(means).reshape(-1, 1, *([1] * num_dims))  # K x 1 x ...
         log_h = self.weights.to(means).log().reshape(x.shape) - 0.5 * math.log(math.pi)
         sd = torch.sqrt(variances / xi)  # 1 x J x ...
         values = log_func(sd * math.sqrt(2.0) * x + means)
-        terms = values + log_h + log_w
+        inner = (values + log_h).logsumexp(0)  # J x ...: the log integrals given xi_j
         if adaptive:
             with torch.no_grad():
-                inner = terms - log_w
-                share = torch.exp(inner - inner.logsumexp(0, keepdim=True)).amax(0)
-                k = inner.argmax(0)
+                terms = values + log_h
+                share = torch.exp(terms - inner.unsqueeze(0)).amax(0)
+                k = terms.argmax(0)
                 edge = (k == 0) | (k == x.shape[0] - 1)
                 limit = 1.35 * float(self.weights.max()) / math.sqrt(math.pi)
                 poor = (share > limit) | edge  # J x ...
             if bool(poor.any()):
-                adapted = self._adaptive_terms(log_func, means, sd, x, log_h, log_w, values, poor)
-                terms = torch.where(poor, adapted, terms)
-        return terms.logsumexp(0).logsumexp(0)
+                adapted, found = self._adaptive_terms(log_func, means, sd, x, values, poor)
+                inner = torch.where(poor & found, adapted, inner)
+        return (inner + log_w.squeeze(0)).logsumexp(0)
 
     @staticmethod
-    def _adaptive_terms(log_func, means, sd, x, log_h, log_w, values, poor: Tensor, steps: int = 30) -> Tensor:
+    def _adaptive_terms(log_func, means, sd, x, values, poor: Tensor, steps: int = 60) -> Tuple[Tensor, Tensor]:
         r"""
-        The log terms of the Gauss-Hermite rule centred at the mode :math:`\mu_*` of
-        :math:`\phi(f)=\text{log\_func}(f)+\log\mathcal N(f;m,s^2)` with the scale
-        :math:`\tau=(-\phi''(\mu_*))^{-1/2}`: :math:`\log h_k/\sqrt\pi+\text{log\_func}(f_k)+\log\mathcal N(f_k;m,s^2)
-        -\log\mathcal N(f_k;\mu_*,\tau^2)` at :math:`f_k=\mu_*+\sqrt2\tau x_k`. The mode is found by safeguarded
-        Newton steps from the best node of the plain rule, until they are below a few units of the precision for the
-        entries `poor` (the only ones used).
+        The log integrals :math:`\log\int e^{\phi(f)}df`, :math:`\phi(f)=\text{log\_func}(f)+\log\mathcal N(f;m,s^2)`,
+        for the entries `poor` (`J x ...`, given the mixing nodes), and where the mode was found:
+
+        * the mode :math:`\mu_*` of :math:`\phi` by Newton steps safeguarded by a bracket (where the derivative changes
+          sign; where a step leaves it, false position (Illinois), or bisection where the bracket did not halve in two
+          steps; while the bracket is open on one side, steps of at most 10, 20, 40,
+          ... times :math:`s`), from the best node of the plain rule or :math:`m`, until a step or the bracket is
+          below :math:`10^{-6}` of the local scale :math:`(-\phi'')^{-1/2}`, or :math:`\phi` is within
+          :math:`10^{-6}` of its maximum by the Newton decrement;
+        * on each side of the mode a scale :math:`\sigma` such that :math:`\phi` drops by about 1 at
+          :math:`\sqrt2\sigma` (between 1/2 and 2; :math:`\sigma=(-\phi''(\mu_*))^{-1/2}` for a Gaussian-like side,
+          otherwise found by expanding or shrinking by 4 and bisection in :math:`\log\sigma`), so that a side cut off
+          by the likelihood (e.g. a count of 0 under a wide marginal) and a side as wide as the marginal are both
+          resolved;
+        * :math:`\int_{-\infty}^{\mu_*}+\int_{\mu_*}^\infty` by the half-range Gauss rule (:func:`_half_range_rule`,
+          3/4 of the number of nodes on each side) in :math:`f=\mu_*\mp\sqrt2\sigma x` (an error of about
+          :math:`10^{-5}` for counts under wide or heavy-tailed marginals, e.g. :math:`5\cdot10^{-5}` for a count of 0
+          and :math:`m=0,s=100`).
         """
         inference = torch.is_inference_mode_enabled()
         if inference:  # differences in double precision where log_func accepts it (not lost to rounding)
@@ -226,40 +279,105 @@ class QExponentialQuadrature1D(GaussHermiteQuadrature1D):
                 wide = probe.dtype == torch.float64
             except (RuntimeError, TypeError, ValueError):
                 wide = False
+
+        def derivatives(f: Tensor, scale: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+            """log_func and its first two derivatives at f (no gradient)."""
+            if inference:  # central differences at a step of 1e-3 of the current scale (in double precision)
+                fw = f.to(torch.float64) if wide else f
+                d = 1e-3 * scale.to(fw.dtype)
+                lower, centre, upper = log_func(fw - d), log_func(fw), log_func(fw + d)
+                g = ((upper - lower) / (2.0 * d)).to(f.dtype)
+                h = ((upper - 2.0 * centre + lower) / d.square()).to(f.dtype)
+                return centre.to(f.dtype), g, h
+            with torch.enable_grad():
+                v = f.clone().requires_grad_(True)
+                lf = log_func(v)
+                (g,) = torch.autograd.grad(lf.sum(), v, create_graph=True)
+                if g.requires_grad:
+                    (h,) = torch.autograd.grad(g.sum(), v)
+                else:  # log_func linear in f
+                    h = torch.zeros_like(g)
+            return lf.detach(), g.detach(), h.detach()
+
         with torch.no_grad():
             m, s = means.detach().unsqueeze(0), sd.detach()  # 1 x J x ...
             prior = values.detach() - 0.5 * ((x * math.sqrt(2.0)) ** 2)
-            start = prior.argmax(0, keepdim=True)
+            best, start = prior.max(0, keepdim=True)
             f = (m + math.sqrt(2.0) * s * x).expand(prior.shape).gather(0, start).squeeze(0)  # J x ...
             m, s = m.squeeze(0).expand(f.shape), s.squeeze(0).expand(f.shape)
-            curv = -1.0 / s.square()
-            tol = max(1e-10, 32.0 * torch.finfo(f.dtype).eps)
+            centre = log_func(m)  # the mean is a start too (all nodes can be far from a narrow log_func)
+            f = torch.where(centre > best.squeeze(0), m, f)
+            inv = 1.0 / s.square()
+            tol = max(1e-6, 32.0 * torch.finfo(f.dtype).eps)  # of the local scale: the rule needs no more
+            lo, hi = torch.full_like(f, -math.inf), torch.full_like(f, math.inf)
+            g_lo, g_hi = torch.ones_like(f), -torch.ones_like(f)
+            last = torch.zeros_like(f)  # the end of the bracket moved last (-1 lower, +1 upper)
+            before = torch.full((2, *f.shape), math.inf, dtype=f.dtype, device=f.device)  # the last two widths
+            limit, scale = 10.0 * s, s
+            done = ~poor
             for _ in range(steps):
-                if inference:  # central differences at a step of 1e-3 of the current scale (in double precision)
-                    fw = f.to(torch.float64) if wide else f
-                    d = 1e-3 * (-curv).to(fw.dtype).rsqrt()
-                    lower, centre, upper = log_func(fw - d), log_func(fw), log_func(fw + d)
-                    g = ((upper - lower) / (2.0 * d)).to(f.dtype)
-                    h = ((upper - 2.0 * centre + lower) / d.square()).to(f.dtype)
-                else:
-                    with torch.enable_grad():
-                        v = f.clone().requires_grad_(True)
-                        (g,) = torch.autograd.grad(log_func(v).sum(), v, create_graph=True)
-                        if g.requires_grad:
-                            (h,) = torch.autograd.grad(g.sum(), v)
-                        else:  # log_func linear in f
-                            h = torch.zeros_like(g)
-                g, h = g.detach() - (f - m) / s.square(), h.detach() - 1.0 / s.square()
-                ok = torch.isfinite(g) & torch.isfinite(h) & (h < 0)
-                curv = torch.where(ok, h, -1.0 / s.square())
-                step = (-g / curv).clamp(-10.0 * s, 10.0 * s)
-                step = torch.where(torch.isfinite(step), step, torch.zeros_like(step))
-                f = f + step
-                if bool(((step.abs() <= tol * (s + f.abs())) | ~poor).all()):
+                lf, g, h = derivatives(f, scale)
+                g, h = g - (f - m) * inv, h - inv
+                finite = torch.isfinite(g)
+                curv = torch.where(finite & torch.isfinite(h) & (h < 0), h, -inv)
+                local = (-curv).rsqrt()
+                if inference:  # differences at a step too wide for the new scale: again at the step for it
+                    finite = finite & (scale <= 10.0 * local)
+                scale = local
+                up, down = finite & (g > 0) & (f > lo), finite & (g < 0) & (f < hi)
+                lo, g_lo = torch.where(up, f, lo), torch.where(up, g, g_lo)
+                hi, g_hi = torch.where(down, f, hi), torch.where(down, g, g_hi)
+                g_hi = torch.where(up & (last < 0), 0.5 * g_hi, g_hi)  # (Illinois: the same end twice)
+                g_lo = torch.where(down & (last > 0), 0.5 * g_lo, g_lo)
+                last = torch.where(up, -1.0, torch.where(down, 1.0, last))
+                closed = torch.isfinite(lo) & torch.isfinite(hi)
+                step = torch.where(finite, -g / curv, torch.zeros_like(g))
+                step = torch.where(closed, step, torch.maximum(torch.minimum(step, limit), -limit))
+                limit = torch.where(closed, limit, 2.0 * limit)
+                new = f + step
+                width = hi - lo
+                newton = finite & (~closed | ((new > lo) & (new < hi)))  # (a Newton step that stays in the bracket)
+                # otherwise in a closed bracket: false position, or the midpoint where the bracket did not halve in
+                # two steps
+                secant = lo + width * (g_lo / (g_lo - g_hi)).clamp(1e-3, 1.0 - 1e-3)
+                inner = torch.where(width > 0.5 * before[0], 0.5 * (lo + hi), secant)
+                before = torch.stack((before[1], torch.where(closed, width, before[1])))
+                new = torch.where(newton, new, torch.where(closed, inner, f))
+                size = tol * local
+                near = (step.abs() <= size) | (g.square() <= -curv * _DECREMENT)  # (phi within that of its maximum)
+                done = done | (newton & near) | (closed & (width <= size))
+                if bool(done.all()):
                     break
-            tau = (-curv).rsqrt()
-            mode = f
-        nodes = mode.unsqueeze(0) + math.sqrt(2.0) * tau.unsqueeze(0) * x  # K x J x ...
+                f = torch.where(done, f, new)
+            found = done & torch.isfinite(lf)
+            mode, phi0 = f, lf - 0.5 * ((f - m) / s).square()
+
+            # the scales of the two sides
+            sign = torch.tensor([-1.0, 1.0], dtype=f.dtype, device=f.device).reshape(2, *([1] * f.dim()))
+
+            def drop(sigma: Tensor) -> Tensor:
+                at = mode + sign * math.sqrt(2.0) * sigma  # 2 x J x ...
+                d = phi0 - (log_func(at) - 0.5 * ((at - m) / s).square())
+                return torch.where(torch.isnan(d), torch.ones_like(d), d)  # (keep the scale where undefined)
+
+            sigma = (-curv).rsqrt().expand(2, *f.shape).clone()
+            low, high = torch.zeros_like(sigma), torch.full_like(sigma, math.inf)
+            d = drop(sigma)
+            for _ in range(24):
+                flat, steep = d < 0.5, d > 2.0
+                if not bool(((flat | steep) & (poor & found)).any()):
+                    break
+                low, high = torch.where(flat, sigma, low), torch.where(steep, sigma, high)
+                wider = torch.where(torch.isfinite(high), (sigma * high).sqrt(), 4.0 * sigma)
+                narrower = torch.where(low > 0, (sigma * low).sqrt(), 0.25 * sigma)
+                sigma = torch.where(flat, wider, torch.where(steep, narrower, sigma))
+                d = drop(sigma)
+
+            num = max(1, (3 * x.shape[0]) // 4)
+            xh, log_wh = _half_range_rule(num)
+            xh = xh.to(device=f.device, dtype=f.dtype).reshape(num, 1, *([1] * f.dim()))  # num x 1 x J x ...
+            log_wh = log_wh.to(device=f.device, dtype=f.dtype).reshape(xh.shape)
+            nodes = (mode + sign * math.sqrt(2.0) * sigma * xh).reshape(2 * num, *f.shape)  # 2num x J x ...
+            log_jac = (log_wh + xh.square() + torch.log(math.sqrt(2.0) * sigma)).reshape(2 * num, *f.shape)
         log_prior = -0.5 * ((nodes - means) / sd).square() - torch.log(sd) - 0.5 * math.log(2.0 * math.pi)
-        log_proposal = -x.square() - torch.log(tau).unsqueeze(0) - 0.5 * math.log(2.0 * math.pi)
-        return log_func(nodes) + log_prior - log_proposal + log_h + log_w
+        return (log_func(nodes) + log_prior + log_jac).logsumexp(0), found

@@ -24,8 +24,10 @@ from .qexponential_mixing import QExponentialMixing, _as_power, _is_two, log_M
 
 
 def _as_tilt(value: Union[Tensor, Number], like: Tensor) -> Tensor:
+    """A tilt as a tensor on the device of `like` (a number in double precision; a tensor keeps its dtype and
+    gradient)."""
     if isinstance(value, Tensor):
-        return value
+        return value if value.device == like.device else value.to(like.device)
     return torch.tensor(float(value), dtype=torch.float64, device=like.device)
 
 
@@ -278,7 +280,7 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
         """
         if self.is_gaussian:
             return torch.ones((), dtype=self.loc.dtype, device=self.loc.device)
-        return self._event_unsqueeze(self.mixing.mean_inverse.sqrt().to(self.loc.dtype))
+        return self._event_unsqueeze(self.mixing.mean_inverse.sqrt().to(device=self.loc.device, dtype=self.loc.dtype))
 
     def confidence_region(self, rescale: bool = False) -> Tuple[Tensor, Tensor]:
         """
@@ -392,7 +394,7 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
             xi = mixing.rsample(shape)
         else:
             xi = mixing.expand(self.batch_shape).rsample(torch.Size(sample_shape))
-        return xi.to(self.loc.dtype)
+        return xi.to(device=self.loc.device, dtype=self.loc.dtype)
 
     def get_base_samples(
         self, sample_shape: torch.Size = torch.Size(), rescale: bool = False, mixing_samples: Optional[Tensor] = None
@@ -413,7 +415,8 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
         base_samples = _standard_normal(shape, dtype=self.loc.dtype, device=self.loc.device)
         if mixing_samples is None:
             mixing_samples = self.sample_mixing(sample_shape)
-        base_samples = base_samples / self._event_unsqueeze(mixing_samples.to(base_samples.dtype)).sqrt()
+        mixing_samples = mixing_samples.to(device=base_samples.device, dtype=base_samples.dtype)
+        base_samples = base_samples / self._event_unsqueeze(mixing_samples).sqrt()
         if rescale:
             base_samples = base_samples / self.rescalor
         return base_samples
@@ -542,6 +545,7 @@ class MultivariateQExponential(TMultivariateNormal, Distribution):
 
         if mixing_samples is None:
             mixing_samples = self.sample_mixing(torch.Size([num_samples]))
+        mixing_samples = mixing_samples.to(device=self.loc.device)
         if settings.ciq_samples.on():
             base_samples = _standard_normal(
                 torch.Size([num_samples]) + self._batch_shape + self.base_sample_shape,

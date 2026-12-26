@@ -168,22 +168,36 @@ class _SoftplusPoisson(_LogRatePoisson):
         f = function_samples
         if f.dtype in (torch.float16, torch.bfloat16):  # at least single precision, as with the log link
             f = f.float()
+        self._f = f
         rate = torch.nn.functional.softplus(f)
-        # the rate is at least 4e-18 where its log is taken; clamped, so that the other branch has a finite gradient
-        self.log_rate = torch.where(f < -40.0, f, rate.clamp_min(torch.finfo(rate.dtype).tiny).log())
+        self.log_rate = self._log_rate(f, rate)
         base_distributions.Poisson.__init__(self, rate, validate_args=validate_args)
+
+    @staticmethod
+    def _log_rate(f: Tensor, rate: Tensor) -> Tensor:
+        # the rate is at least 4e-18 where its log is taken; clamped, so that the other branch has a finite gradient;
+        # f = -inf (a zero rate) becomes the lowest finite number, so that a count of 0 gives 0 there, not 0 * (-inf)
+        low = f.clamp_min(torch.finfo(f.dtype).min)
+        return torch.where(f < -40.0, low, rate.clamp_min(torch.finfo(rate.dtype).tiny).log())
 
     def expand(self, batch_shape, _instance=None):
         new = self._get_checked_instance(_SoftplusPoisson, _instance)
-        return super().expand(batch_shape, _instance=new)
+        new = super().expand(batch_shape, _instance=new)
+        new._f = self._f.expand(torch.Size(batch_shape))
+        return new
 
     def log_prob(self, value: Tensor) -> Tensor:
         if self._validate_args:
             self._validate_sample(value)
-        f = self.log_rate  # finite
+        f = self.log_rate  # finite, except at f = -inf
         given = torch.as_tensor(value, device=f.device)
         value = given.to(f.dtype)
         if _large_counts(value):
+            if f.dtype != torch.float64 and f.device.type != "mps":  # log y - log rate near 0: in double precision
+                f64 = self._f.to(torch.float64)
+                rate = torch.nn.functional.softplus(f64)
+                terms = _count_terms(given, torch.float64)
+                return _stable_log_density(self._log_rate(f64, rate), given.to(torch.float64), rate, terms).to(f.dtype)
             return _stable_log_density(f, value, self.rate, _count_terms(given, f.dtype))
         return value * f - self.rate - (value + 1).lgamma()
 

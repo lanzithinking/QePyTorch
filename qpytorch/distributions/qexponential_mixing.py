@@ -2282,10 +2282,13 @@ class LogMTable:
     M_\nu(\rho)`, the mean of :math:`F_q^{(\nu,\rho)}` (the weights of EM for a MAP estimate). The methods also
     take a number or a NumPy array, and then return a float or an array (computed with Python floats or NumPy, the
     same interpolation, without gradient): a few microseconds per call, for scalar loops such as SciPy optimizers
-    and root finders. Values of
-    :math:`\rho` outside :math:`[e^{\text{log\_rho\_min}}, e^{\text{log\_rho\_max}}]` are clamped to the range
-    (for :math:`\nu\ge q+1`, :math:`M_\nu(\rho)\to\infty` as :math:`\rho\to0`). For :math:`q=2`,
-    :math:`\log M_\nu(\rho)=-\rho/2` exactly.
+    and root finders. Outside :math:`[e^{\text{log\_rho\_min}}, e^{\text{log\_rho\_max}}]`, :math:`\log M_\nu` is
+    continued by its tangent at the end of the table (in :math:`\rho`; :math:`\log M_\nu` is convex in
+    :math:`\rho`), and :math:`\mathbb E[\xi\mid\nu,\rho]` by its value there, so that the value, the derivative
+    and the mean agree everywhere (and EM for a MAP estimate decreases its objective). Below the table this smooths
+    :math:`\log M_\nu` where it is singular at :math:`\rho=0` (for :math:`\nu\ge q+1`, :math:`M_\nu(\rho)\to\infty`
+    as :math:`\rho\to0`): a finite penalty at :math:`\rho<e^{-20}` (by default). Integer tensors are promoted to
+    double precision. For :math:`q=2`, :math:`\log M_\nu(\rho)=-\rho/2` exactly.
 
     :param power: The power :math:`q\in(0,2]` (a number; no gradient in :math:`q`).
     :param nu: The tilt :math:`\nu\ge0` (a number, e.g. the size of a group).
@@ -2305,6 +2308,7 @@ class LogMTable:
         self.gaussian = abs(q - 2.0) < 1e-12
         self.lr0, self.num = float(log_rho_min), int(num)
         self.dlr = (float(log_rho_max) - float(log_rho_min)) / (self.num - 1)
+        self._rho_ends = (math.exp(self.lr0), math.exp(self.lr0 + (self.num - 1) * self.dlr))  # (tangents beyond)
         self._host = None  # the table as Python lists and NumPy arrays, for numbers and arrays (see _lookup_host)
         if self.gaussian:
             return
@@ -2321,13 +2325,15 @@ class LogMTable:
         self.lm, self.lmx = LogMTable._cache[key]  # log M_nu and log E[xi | nu, rho] on the grid
 
     def _position(self, rho: Tensor) -> Tuple[Tensor, Tensor]:
-        x = (torch.log(rho.to(_DTYPE).clamp_min(1e-300)) - self.lr0) / self.dlr
+        x = (torch.log(rho.clamp_min(1e-300)) - self.lr0) / self.dlr
         x = x.clamp(0.0, self.num - 1 - 1e-9)
         i = torch.floor(x).long()
         return i, x - i
 
     def _lookup(self, rho: Tensor) -> Tuple[Tensor, Tensor]:
-        """(log M_nu(rho), log E[xi | nu, rho]) by interpolation (no gradient)."""
+        """(log M_nu(rho), log E[xi | nu, rho]) by interpolation (no gradient), continued by tangents beyond."""
+        out_dtype = rho.dtype if rho.is_floating_point() else _DTYPE
+        rho = rho.to(_DTYPE)
         i, t = self._position(rho)
         lm, lmx = self.lm.to(rho.device), self.lmx.to(rho.device)
         r0 = torch.exp(self.lr0 + i.to(_DTYPE) * self.dlr)
@@ -2339,7 +2345,9 @@ class LogMTable:
             (2 * t3 - 3 * t2 + 1) * lm[i] + (t3 - 2 * t2 + t) * d0 + (-2 * t3 + 3 * t2) * lm[i + 1] + (t3 - t2) * d1
         )
         log_mean = lmx[i] * (1 - t) + lmx[i + 1] * t
-        return log_m.to(rho.dtype), log_mean.to(rho.dtype)
+        # beyond the table: the tangent (rho - its end, 0 inside), with the mean at the end
+        log_m = log_m - 0.5 * torch.exp(log_mean) * (rho - rho.clamp(*self._rho_ends))
+        return log_m.to(out_dtype), log_mean.to(out_dtype)
 
     def _lookup_host(self, rho) -> tuple:
         """:meth:`_lookup` for a number (Python floats) or a NumPy array (NumPy), without tensors."""
@@ -2348,27 +2356,33 @@ class LogMTable:
             self._host = (lm.tolist(), lmx.tolist(), lm, lmx, math.exp(self.dlr))
         lm_l, lmx_l, lm_a, lmx_a, step = self._host
         lr0, dlr = self.lr0, self.dlr
+        lo, hi = self._rho_ends
         if isinstance(rho, Number):
-            x = (math.log(max(float(rho), 1e-300)) - lr0) / dlr
+            rho = float(rho)
+            x = (math.log(max(rho, 1e-300)) - lr0) / dlr
             x = min(max(x, 0.0), self.num - 1 - 1e-9)
             i = int(x)  # (x >= 0)
             t = x - i
             m0, m1, e0, e1 = lm_l[i], lm_l[i + 1], lmx_l[i], lmx_l[i + 1]
             exp = math.exp
+            beyond = rho - min(max(rho, lo), hi)
         else:
-            x = (np.log(np.maximum(np.asarray(rho, dtype=np.float64), 1e-300)) - lr0) / dlr
+            rho = np.asarray(rho, dtype=np.float64)
+            x = (np.log(np.maximum(rho, 1e-300)) - lr0) / dlr
             x = np.clip(x, 0.0, self.num - 1 - 1e-9)
             i = x.astype(np.intp)
             t = x - i
             m0, m1, e0, e1 = lm_a[i], lm_a[i + 1], lmx_a[i], lmx_a[i + 1]
             exp = np.exp
+            beyond = rho - np.clip(rho, lo, hi)
         r0 = exp(lr0 + i * dlr)
         d0 = -0.5 * r0 * exp(e0) * dlr  # d log M / d log rho at the nodes
         d1 = -0.5 * (r0 * step) * exp(e1) * dlr
         t2 = t * t
         t3 = t2 * t
         log_m = (2 * t3 - 3 * t2 + 1) * m0 + (t3 - 2 * t2 + t) * d0 + (-2 * t3 + 3 * t2) * m1 + (t3 - t2) * d1
-        return log_m, e0 * (1 - t) + e1 * t
+        log_mean = e0 * (1 - t) + e1 * t
+        return log_m - 0.5 * exp(log_mean) * beyond, log_mean
 
     def log_M(self, rho: Union[Tensor, Number, np.ndarray]) -> Union[Tensor, float, np.ndarray]:
         r""":math:`\log M_\nu(\rho)` (differentiable in `rho`, if a tensor)."""
@@ -2376,6 +2390,7 @@ class LogMTable:
             if self.gaussian:
                 return -0.5 * (float(rho) if isinstance(rho, Number) else np.asarray(rho, dtype=np.float64))
             return self._lookup_host(rho)[0]
+        rho = rho if rho.is_floating_point() else rho.to(_DTYPE)
         if self.gaussian:
             return -0.5 * rho
         return _TableLogM.apply(rho, self)
@@ -2386,6 +2401,7 @@ class LogMTable:
             if self.gaussian:
                 return 0.0 if isinstance(rho, Number) else np.zeros(np.shape(rho))
             return self._lookup_host(rho)[1]
+        rho = rho if rho.is_floating_point() else rho.to(_DTYPE)
         if self.gaussian:
             return torch.zeros_like(rho)
         return self._lookup(rho.detach())[1]
