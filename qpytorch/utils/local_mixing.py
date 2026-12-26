@@ -14,7 +14,13 @@ one mixing variable. This module provides
   atoms are localized in space and in frequency; a prior that is diagonal in :math:`w` takes the variances
   :math:`d_j=(\mathbf T^\top\Lambda\mathbf T)_{jj}` of the Matern spectrum :math:`\Lambda`
   (:meth:`WaveletFrame.variances`);
-* groupings (`groups(spec)` of either basis, or the generic :func:`window_groups` and :func:`frequency_groups`):
+* :class:`GradientFrame`: a tight frame of the same span whose coefficients are the differences of the field between
+  neighbouring cells, :math:`\mathbf T^\top=\nabla(-\Delta)^{-1/2}` (plus the mean), for local mixing of the
+  gradient (where the jumps are), in 1-D and 2-D;
+* :class:`CovariancePreservingMap`: :math:`\theta=\Lambda^{1/2}\mathbf Tz` for any of these frames
+  (:math:`\mathbf T=\mathbf I` for the cosine basis): with :math:`\mathbf T\mathbf T^\top=\mathbf I`, a local
+  prior on :math:`z` gives :math:`\theta` the covariance of the GP with spectrum :math:`\Lambda` for any grouping;
+* groupings (`groups(spec)` of each basis or frame, or the generic :func:`window_groups` and :func:`frequency_groups`):
 
   - in the physical domain, `window<B>`: the domain is cut into :math:`B` (:math:`B\times B` in 2-D) windows and all
     detail coefficients centred in a window share one mixing variable (a local amplitude or volatility); `tri` (2-D):
@@ -40,6 +46,8 @@ from torch import Tensor
 
 __all__ = [
     "CosineBasis",
+    "CovariancePreservingMap",
+    "GradientFrame",
     "WaveletFrame",
     "dct_matrix",
     "frequency_groups",
@@ -394,3 +402,232 @@ class WaveletFrame:
             f = 2 if spec == "pair" else int(spec[5:])
             return _relabel(np.where(lev == 0, -1, lev * self.K + pos[:, 0] // f))
         raise ValueError(f"Unknown groups {spec!r} for a {self.dim}-D wavelet frame.")
+
+
+# ------------------------------------------------------------------------------------------------ gradient frame
+class GradientFrame:
+    r"""
+    A tight frame of the span of :math:`K` cosine modes per dimension (:class:`CosineBasis`) whose coefficients are
+    the differences of the field between neighbouring cells, on a regular grid of :math:`n\ge K` cells per dimension
+    (default :math:`n=K`, the grid of :class:`WaveletFrame`): :math:`\theta=\mathbf Tw` with
+
+    .. math::
+
+        \mathbf T^\top\theta=\big(\nabla(-\Delta)^{-1/2}\theta,\ \theta_0\big),\qquad
+        \mathbf T\mathbf T^\top=\mathbf I_L,
+
+    :math:`\nabla` the differences across the faces between cells and :math:`\Delta` the Neumann Laplacian of the grid,
+    diagonal in the cosine modes (eigenvalues :math:`-h_k^2`, or :math:`-(h_k^2+h_l^2)` in 2-D,
+    :math:`h_k=2\sin(\pi k/(2n))`); the last coefficient is the mean mode :math:`\theta_0`. In 1-D, :math:`\mathbf T`
+    is `K x n` (orthogonal for :math:`n=K`); in 2-D it is `K^2 x (2n(n-1)+1)`: about twice as many coefficients as
+    :math:`\theta`, a tight frame rather than a basis. The transforms are matrix-free (:attr:`T` builds the matrix).
+
+    With the covariance-preserving map :math:`\theta=\Lambda^{1/2}\mathbf Tz` (:class:`CovariancePreservingMap`) and a
+    local prior on :math:`z`, the covariance of :math:`\theta` is that of the GP with spectrum :math:`\Lambda` for any
+    grouping, and the mixing variables let the size of the gradient vary from place to place: where the jumps are.
+    For :math:`\Lambda\propto(-\Delta)^{-1}`, :math:`z` is the gradient of the field itself (up to sign), so a field
+    with a sharp edge has large :math:`z` only along the edge. The mixing law of the consistent Q-EP does not depend on
+    the number of coefficients, so with one group the law of :math:`\theta` is exactly the global consistent Q-EP,
+    although :math:`z` is longer than :math:`\theta`. As for any tight frame that is not a basis, :math:`z` is not
+    determined by :math:`\theta`: :meth:`w_of_theta` gives the smallest :math:`w` with :math:`\mathbf Tw=\theta`.
+
+    Layout of :math:`w` (length :attr:`size`): in 1-D, the :math:`n-1` differences :math:`u_i-u_{i-1}`
+    (:math:`i=1,\dots,n-1`), then the mean; in 2-D, the differences between rows :math:`i-1` and :math:`i` (`(n-1) x
+    n`, row-major), those between columns :math:`j-1` and :math:`j` (`n x (n-1)`), then the mean. Per coefficient:
+    :attr:`axis` (the axis of the difference, -1 for the mean), :attr:`cells` (the cell :math:`i` of the face between
+    cells :math:`i-1` and :math:`i`, in both directions, so that the two components of the gradient at a cell share
+    its group; -1 for the mean) and :attr:`centers` (the centre of that cell in :math:`[0,1)^D`).
+
+    :param K: Cosine modes per dimension.
+    :param dim: 1 or 2.
+    :param n: Cells per dimension of the grid of the differences (:math:`n\ge K`; default :math:`K`).
+    """
+
+    def __init__(self, K: int, dim: int = 1, n: Optional[int] = None, device=None, dtype=torch.float64):
+        if dim not in (1, 2):
+            raise ValueError("dim must be 1 or 2.")
+        n = K if n is None else int(n)
+        if K > n:
+            raise ValueError(f"K = {K} cosine modes need at least K cells (n = {n}).")
+        if n < 2:
+            raise ValueError("The grid needs at least 2 cells per dimension.")
+        self.K, self.n, self.dim, self.dtype = K, n, dim, dtype
+        self.L = K**dim
+        self.D = dct_matrix(n, K, device, dtype)  # n x K: the cosine modes on the cells
+        self.device = self.D.device
+        on = dict(dtype=dtype, device=self.device)
+        k = torch.arange(K, **on)
+        # (n-1) x K: the differences of the cosine modes across the faces, divided by h_k (orthonormal sine modes)
+        self.S = math.sqrt(2.0 / n) * torch.sin(math.pi * torch.arange(1, n, **on)[:, None] * k[None, :] / n)
+        h = 2.0 * torch.sin(math.pi * k / (2 * n))
+        face, cell = np.arange(1, n), np.arange(n)
+        if dim == 1:
+            self.size = n
+            self._e0 = torch.zeros(K, **on)
+            self._e0[0] = 1.0
+            self.axis = np.r_[np.zeros(n - 1, dtype=int), -1]
+            self.cells = np.r_[face, -1][:, None]
+        else:
+            r = torch.sqrt(h[:, None] ** 2 + h[None, :] ** 2)
+            r[0, 0] = 1.0
+            self._row, self._col = h[:, None] / r, h[None, :] / r  # K x K weights of the row and column differences
+            self._e0 = torch.zeros(K, K, **on)
+            self._e0[0, 0] = 1.0
+            self.size = 2 * n * (n - 1) + 1
+            rows = np.stack(np.meshgrid(face, cell, indexing="ij"), -1).reshape(-1, 2)
+            cols = np.stack(np.meshgrid(cell, face, indexing="ij"), -1).reshape(-1, 2)
+            self.axis = np.r_[np.zeros(len(rows), dtype=int), np.ones(len(cols), dtype=int), -1]
+            self.cells = np.r_[rows, cols, [[-1, -1]]]
+        self.centers = np.where(self.cells < 0, 0.5, (self.cells + 0.5) / n)
+        self._T = None
+
+    # -------------------------------------------------- transforms
+    def theta_of_w(self, w: Tensor) -> Tensor:
+        r""":math:`\theta=\mathbf Tw` for `w` (`... x size`), on the device of the frame."""
+        w = w.to(device=self.device, dtype=self.dtype)
+        n = self.n
+        if self.dim == 1:
+            return w[..., : n - 1] @ self.S + w[..., -1:] * self._e0
+        nr, batch = (n - 1) * n, w.shape[:-1]
+        X = w[..., :nr].reshape(*batch, n - 1, n)
+        Y = w[..., nr : 2 * nr].reshape(*batch, n, n - 1)
+        theta = self._row * (self.S.T @ X @ self.D) + self._col * (self.D.T @ Y @ self.S)
+        return (theta + w[..., -1:, None] * self._e0).reshape(*batch, self.L)
+
+    def w_of_theta(self, theta: Tensor) -> Tensor:
+        r""":math:`w=\mathbf T^\top\theta` (the smallest :math:`w` with :math:`\mathbf Tw=\theta`), on the device of
+        the frame."""
+        theta = theta.to(device=self.device, dtype=self.dtype)
+        if self.dim == 1:
+            return torch.cat([theta @ self.S.T, theta[..., :1]], -1)
+        Th = theta.reshape(*theta.shape[:-1], self.K, self.K)
+        X = self.S @ (self._row * Th) @ self.D.T
+        Y = self.D @ (self._col * Th) @ self.S.T
+        return torch.cat([X.flatten(-2), Y.flatten(-2), Th[..., 0, :1]], -1)
+
+    @property
+    def T(self) -> Tensor:
+        r"""The `L x size` matrix :math:`\mathbf T` (built once)."""
+        if self._T is None:
+            if self.dim == 1:
+                self._T = torch.cat([self.S.T, self._e0[:, None]], 1)
+            else:
+                X = torch.kron(self.S, self.D) * self._row.reshape(-1)
+                Y = torch.kron(self.D, self.S) * self._col.reshape(-1)
+                self._T = torch.cat([X.T, Y.T, self._e0.reshape(-1, 1)], 1)
+        return self._T
+
+    def variances(self, lam: Tensor) -> Tensor:
+        r"""
+        :math:`\operatorname{diag}(\mathbf T^\top\operatorname{diag}(\lambda)\mathbf T)`: the variances of the
+        coefficients :math:`\mathbf T^\top\theta` of a field with spectrum `lam` (`L`) in the cosine basis.
+        """
+        lam = torch.as_tensor(lam).to(device=self.device, dtype=self.dtype)
+        S2, D2 = self.S**2, self.D**2
+        if self.dim == 1:
+            return torch.cat([S2 @ lam, lam[:1]])
+        Lm = lam.reshape(self.K, self.K)
+        X = S2 @ (self._row**2 * Lm) @ D2.T
+        Y = D2 @ (self._col**2 * Lm) @ S2.T
+        return torch.cat([X.reshape(-1), Y.reshape(-1), Lm[0, :1]])
+
+    # -------------------------------------------------- groups
+    def groups(self, spec: str) -> np.ndarray:
+        r"""
+        Group index of each coefficient for the local prior:
+
+        * `all`: one group (the global consistent Q-EP);
+        * `window<B>`: physical domain, :math:`B` (:math:`B\times B`) windows of width :math:`1/B`
+          (:func:`window_groups` of :attr:`centers`): the differences at the cells of a window share one mixing
+          variable;
+        * `cell`: one group per cell (in 2-D, both components of the gradient at the cell, so that edges of every
+          direction are treated alike up to the grid).
+
+        In `window<B>` and `cell` the mean forms one group. When the grid is refined, keep the width of the windows
+        fixed (`window<B>`), not the number of cells per group: with more and more mixing variables per unit length,
+        the prior behaves more and more like the GP.
+        """
+        if spec == "all":
+            return np.zeros(self.size, dtype=int)
+        if spec == "cell":
+            return window_groups(self.centers, self.n, coarse=self.axis < 0)
+        if spec.startswith("window"):
+            return window_groups(self.centers, int(spec[6:]), coarse=self.axis < 0)
+        raise ValueError(f"Unknown groups {spec!r} for a gradient frame: use all, cell or window<B>.")
+
+
+# ------------------------------------------------------------------------------------------------ the map to theta
+class CovariancePreservingMap:
+    r"""
+    The map :math:`\theta=\mathbf Mz=\Lambda^{1/2}\mathbf Tz` from frame coefficients :math:`z` (`size`) to the cosine
+    coefficients :math:`\theta` (`L`) of a field whose GP has the spectrum :math:`\Lambda=\operatorname{diag}(\lambda)`
+    (e.g. :func:`matern_spectrum`), for a frame with :math:`\mathbf T\mathbf T^\top=\mathbf I_L`. Then
+    :math:`\mathbf M\mathbf M^\top=\Lambda`: a local prior on :math:`z` with one scale
+    (:class:`~qpytorch.distributions.LocalQExponential`) gives :math:`\theta` the covariance of the GP (up to the
+    factor :math:`\kappa_q s^2`) for any grouping, the GP itself at :math:`q=2` and the global consistent Q-EP with
+    one group. The frame decides what :math:`z` describes and the groups which coefficients share a mixing variable:
+
+    * `frame=None` (:math:`\mathbf T=\mathbf I`): the cosine coefficients (the spectral domain, groups of
+      :meth:`CosineBasis.groups`);
+    * a :class:`WaveletFrame`: wavelet coefficients, localized in space and in frequency (`levels=0`: the values of
+      the field on the cells), the physical domain;
+    * a :class:`GradientFrame`: the differences of the field between neighbouring cells;
+    * a tensor `L x size` with orthonormal rows, e.g. :math:`\mathbf V^\top\mathbf T` for a rotated basis.
+
+    :meth:`z_of_theta` whitens: :math:`z=\mathbf T^\top\Lambda^{-1/2}\theta`, the smallest :math:`z` with
+    :math:`\mathbf Mz=\theta` (the only one when :math:`\mathbf T` is square). This differs from a prior with
+    independent frame coefficients of variances :math:`\operatorname{diag}(\mathbf T^\top\Lambda\mathbf T)`
+    (:meth:`WaveletFrame.variances`), whose covariance is not that of the GP.
+
+    Tensors are kept on the device of the frame (of `lam` without a frame), with its dtype; inputs are moved there.
+
+    :param lam: The spectrum :math:`\lambda>0` (`L`), e.g. :func:`matern_spectrum` (a gradient flows to it).
+    :param frame: None, a frame (:class:`WaveletFrame`, :class:`GradientFrame`, or an object with `theta_of_w`,
+        `w_of_theta`, `T`, `size` or `L`, `device` and `dtype`) or a tensor `L x size`.
+    """
+
+    def __init__(self, lam: Tensor, frame=None):
+        if isinstance(frame, Tensor):
+            device, dtype, size = frame.device, frame.dtype, frame.shape[-1]
+        elif frame is None:
+            lam_ = torch.as_tensor(lam)
+            device, dtype = lam_.device, lam_.dtype if lam_.is_floating_point() else torch.float64
+            size = lam_.numel()
+        else:
+            device = getattr(frame, "device", None)
+            device = torch.device(device) if device is not None else torch.device("cpu")
+            dtype, size = getattr(frame, "dtype", torch.float64), getattr(frame, "size", None) or frame.L
+        lam = torch.as_tensor(lam).to(device=device, dtype=dtype).reshape(-1)
+        if isinstance(frame, Tensor) and frame.shape[0] != lam.numel():
+            raise ValueError(f"T has {frame.shape[0]} rows for a spectrum of {lam.numel()} values.")
+        self.frame, self.lam, self.device, self.dtype = frame, lam, device, dtype
+        self.L, self.size = lam.numel(), int(size)
+        self.root = lam.sqrt()
+
+    def theta_of_z(self, z: Tensor) -> Tensor:
+        r""":math:`\theta=\Lambda^{1/2}\mathbf Tz` for `z` (`... x size`)."""
+        z = z.to(device=self.device, dtype=self.dtype)
+        if self.frame is None:
+            t = z
+        elif isinstance(self.frame, Tensor):
+            t = z @ self.frame.T
+        else:
+            t = self.frame.theta_of_w(z)
+        return self.root * t
+
+    def z_of_theta(self, theta: Tensor) -> Tensor:
+        r""":math:`z=\mathbf T^\top\Lambda^{-1/2}\theta` for `theta` (`... x L`)."""
+        v = theta.to(device=self.device, dtype=self.dtype) / self.root
+        if self.frame is None:
+            return v
+        if isinstance(self.frame, Tensor):
+            return v @ self.frame
+        return self.frame.w_of_theta(v)
+
+    def matrix(self) -> Tensor:
+        r"""The `L x size` matrix :math:`\mathbf M=\Lambda^{1/2}\mathbf T` (e.g. for the design :math:`\mathbf F\mathbf M`
+        of :meth:`~qpytorch.models.LocalQEPLinearModel.from_data`)."""
+        if self.frame is None:
+            return torch.diag(self.root)
+        T = self.frame if isinstance(self.frame, Tensor) else self.frame.T
+        return self.root[:, None] * T.to(device=self.device, dtype=self.dtype)
